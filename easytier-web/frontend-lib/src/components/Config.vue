@@ -5,6 +5,7 @@ import InputGroup from 'primevue/inputgroup'
 import InputGroupAddon from 'primevue/inputgroupaddon'
 import {
   addRow,
+  CompressionAlgoPb,
   DEFAULT_NETWORK_CONFIG,
   defaultFlagValue,
   formFlags,
@@ -149,6 +150,15 @@ function flagChecked(field: keyof NetworkConfig): boolean {
 function setFlag(field: keyof NetworkConfig, value: boolean) {
   Object.assign(curNetwork.value, { [field]: value })
 }
+
+const compressionEnabled = computed({
+  get: () => curNetwork.value.data_compress_algo === CompressionAlgoPb.Zstd,
+  set: (enabled: boolean) => {
+    curNetwork.value.data_compress_algo = enabled
+      ? CompressionAlgoPb.Zstd
+      : CompressionAlgoPb.None
+  },
+})
 
 const portForwardProtocolOptions = ref(["tcp", "udp"]);
 
@@ -383,6 +393,13 @@ function removeVpnPortalClient(index: number) {
                         @update:model-value="setFlag(flag.field, $event)" />
                       <label :for="flag.field" class="ml-2"> {{ t(flag.field) }} </label>
                       <span class="pi pi-question-circle ml-2 self-center" v-tooltip="t(flag.help)"></span>
+                    </div>
+
+                    <div class="basis-[20rem] flex items-center">
+                      <Checkbox v-model="compressionEnabled" input-id="data_compress_algo" :binary="true" />
+                      <label for="data_compress_algo" class="ml-2"> {{ t('enable_compression') }} </label>
+                      <span class="pi pi-question-circle ml-2 self-center"
+                        v-tooltip="t('enable_compression_help')"></span>
                     </div>
 
                   </div>

@@ -198,6 +198,8 @@ loss_rate: 丢包率
 nat_type: NAT 类型
 
 flags_switch: 功能开关
+enable_compression: 启用数据压缩
+enable_compression_help: 使用 Zstandard 压缩数据平面数据包。网络中的所有对等节点应使用相同设置。
 
 latency_first: 开启延迟优先模式
 latency_first_help: 忽略中转跳数，选择总延迟最低的路径

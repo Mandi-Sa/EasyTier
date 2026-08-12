@@ -7,6 +7,7 @@ import type { FlagMeta } from '../src/generated/proto/annotations'
 import { NetworkConfig as NetworkConfigPb } from '../src/generated/proto/api_manage'
 import { Flags as FlagsPb } from '../src/generated/proto/common'
 import {
+  CompressionAlgoPb,
   DEFAULT_NETWORK_CONFIG,
   normalizeNetworkConfig,
   toBackendNetworkConfig,
@@ -643,6 +644,34 @@ describe('Config.vue network config projection', () => {
     const generated = mountConfig(incomplete)
     await nextTick()
     expect(atob(generated.curNetwork.vpn_portal_config!.wireguard_private_key!)).toHaveLength(32)
+  })
+
+  it('maps the compression checkbox to the Zstd and None algorithms', async () => {
+    const { curNetwork, wrapper } = mountConfig()
+    await nextTick()
+
+    const compressionCheckbox = wrapper.find<HTMLInputElement>('#data_compress_algo')
+    expect(compressionCheckbox.element.checked).toBe(false)
+    expect(curNetwork.data_compress_algo).toBeUndefined()
+
+    await compressionCheckbox.setValue(true)
+    await nextTick()
+    expect(curNetwork.data_compress_algo).toBe(CompressionAlgoPb.Zstd)
+    expect(toBackendNetworkConfig(curNetwork).data_compress_algo).toBe('Zstd')
+
+    await compressionCheckbox.setValue(false)
+    await nextTick()
+    expect(curNetwork.data_compress_algo).toBe(CompressionAlgoPb.None)
+    expect(toBackendNetworkConfig(curNetwork).data_compress_algo).toBe('None')
+  })
+
+  it('projects an existing Zstd compression setting as enabled', async () => {
+    const config = makeConfig()
+    config.data_compress_algo = CompressionAlgoPb.Zstd
+    const { wrapper } = mountConfig(config)
+    await nextTick()
+
+    expect(input(wrapper, '#data_compress_algo').checked).toBe(true)
   })
 
   it('keeps uint64 input editable without losing large values', async () => {

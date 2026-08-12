@@ -197,6 +197,8 @@ loss_rate: Loss Rate
 nat_type: NAT Type
 
 flags_switch: Feature Switch
+enable_compression: Enable data compression
+enable_compression_help: Compress data-plane packets with Zstandard. All peers in the network should use the same setting.
 
 latency_first: Enable Latency-First Mode
 latency_first_help: Ignore hop count and select the path with the lowest total latency
