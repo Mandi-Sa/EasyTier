@@ -545,4 +545,62 @@ pub mod tests {
             .unwrap();
         assert_eq!(proxy_addr, peer_addr.to_string());
     }
+
+    #[tokio::test]
+    async fn ws_forwarded_ipv6_keeps_the_full_client_address() {
+        let mut listener = WsTunnelListener::new("ws://127.0.0.1:25571".parse().unwrap());
+        listener.listen().await.unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let tunnel = listener.accept().await.unwrap();
+
+            let remote_addr = tunnel
+                .info()
+                .unwrap()
+                .remote_addr
+                .unwrap()
+                .url
+                .parse::<url::Url>()
+                .unwrap();
+
+            assert_eq!(
+                remote_addr.host(),
+                Some(url::Host::Ipv6("240e:382:1888::1".parse().unwrap()))
+            );
+            let proxy_addr = remote_addr
+                .query_pairs()
+                .find(|(k, _)| k == "proxy")
+                .map(|(_, v)| v.into_owned())
+                .unwrap();
+            assert_eq!(proxy_addr, "127.0.0.1:25572");
+
+            tunnel
+        });
+
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:25572".parse().unwrap()).unwrap();
+        let mut stream = socket
+            .connect("127.0.0.1:25571".parse().unwrap())
+            .await
+            .unwrap();
+
+        let handshake = "GET / HTTP/1.1\r\n\
+                         Host: 127.0.0.1:25571\r\n\
+                         Upgrade: websocket\r\n\
+                         Connection: Upgrade\r\n\
+                         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                         Sec-WebSocket-Version: 13\r\n\
+                         X-Forwarded-For: 240e:382:1888::1, 192.168.1.1\r\n\
+                         \r\n";
+
+        stream.write_all(handshake.as_bytes()).await.unwrap();
+
+        let mut buf = [0u8; 1024];
+        let bytes_read = stream.read(&mut buf).await.unwrap();
+        let response = String::from_utf8_lossy(&buf[..bytes_read]);
+
+        assert!(response.contains("101 Switching Protocols"));
+
+        let _tunnel = server_task.await.unwrap();
+    }
 }

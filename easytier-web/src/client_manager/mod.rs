@@ -450,17 +450,25 @@ impl ClientManager {
         self.storage.db()
     }
 
+    fn ip_from_client_url(client_url: &url::Url) -> Option<std::net::IpAddr> {
+        match client_url.host()? {
+            url::Host::Ipv4(ip) => Some(std::net::IpAddr::V4(ip)),
+            url::Host::Ipv6(ip) => Some(std::net::IpAddr::V6(ip)),
+            url::Host::Domain(host) => match host.parse() {
+                Ok(ip) => Some(ip),
+                Err(_) => {
+                    tracing::debug!("Failed to parse host as IP address: {}", host);
+                    None
+                }
+            },
+        }
+    }
+
     fn lookup_location(
         client_url: &url::Url,
         geoip_db: Arc<Option<maxminddb::Reader<Vec<u8>>>>,
     ) -> Option<Location> {
-        let host = client_url.host_str()?;
-        let ip: std::net::IpAddr = if let Ok(ip) = host.parse() {
-            ip
-        } else {
-            tracing::debug!("Failed to parse host as IP address: {}", host);
-            return None;
-        };
+        let ip = Self::ip_from_client_url(client_url)?;
 
         // Skip lookup for private/special IPs
         let is_private = match ip {
@@ -2308,5 +2316,23 @@ mod tests {
         );
 
         webhook_server.abort();
+    }
+
+    #[test]
+    fn ip_from_client_url_reads_forwarded_ipv4() {
+        let url = url::Url::parse("ws://203.0.113.5/?proxy=127.0.0.1%3A8922").unwrap();
+        assert_eq!(
+            ClientManager::ip_from_client_url(&url),
+            Some("203.0.113.5".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn ip_from_client_url_reads_bracketed_forwarded_ipv6() {
+        let url = url::Url::parse("ws://[240e:382:1888::1]/?proxy=127.0.0.1%3A8922").unwrap();
+        assert_eq!(
+            ClientManager::ip_from_client_url(&url),
+            Some("240e:382:1888::1".parse().unwrap())
+        );
     }
 }

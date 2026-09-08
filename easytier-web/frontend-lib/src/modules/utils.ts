@@ -103,12 +103,23 @@ export interface DeviceInfo {
     last_seen?: string;
 }
 
+export function publicIpFromClientUrl(clientUrl: unknown): string {
+    if (typeof clientUrl !== 'string' || clientUrl.length === 0) {
+        return '';
+    }
+    try {
+        return new URL(clientUrl).hostname.replace(/^\[|\]$/g, '');
+    } catch {
+        return clientUrl;
+    }
+}
+
 export function buildDeviceInfo(device: any): DeviceInfo {
     const runningInstances = device.info?.running_network_instances ?? [];
     let dev_info: DeviceInfo = {
         hostname: device.info?.hostname,
         alias: device.alias || undefined,
-        public_ip: device.client_url,
+        public_ip: publicIpFromClientUrl(device.client_url),
         running_network_instances: runningInstances.map((instance: any) => UuidToStr(instance)),
         running_network_count: runningInstances.length,
         report_time: device.info?.report_time,
