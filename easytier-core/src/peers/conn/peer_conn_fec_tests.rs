@@ -155,7 +155,7 @@ fn create_connections(
             conn.local_features()
                 .iter()
                 .any(|feature| feature == fec::FEATURE),
-            tunnel_type == "udp",
+            fec::max_symbol_size_for_tunnel(tunnel_type).is_some(),
         );
     }
     (client, server, filters)
@@ -548,5 +548,36 @@ async fn proxy_packet_types_require_an_explicit_flag_from_either_endpoint() {
         for conn in [&client, &server] {
             assert_eq!(conn.get_conn_info().fec.unwrap().active, enabled);
         }
+    }
+}
+
+#[tokio::test]
+async fn faketcp_connection_negotiates_fec_recovers_drops_and_caps_mtu() {
+    for noise in [false, true] {
+        let (client, server, filters) = connect([true, false], "faketcp_bpf", noise).await;
+        for conn in [&client, &server] {
+            let info = conn.get_conn_info();
+            assert!(info.features.iter().any(|feature| feature == fec::FEATURE));
+            assert!(info.fec.unwrap().active);
+        }
+        exchange(&client, &server, PacketType::Data).await;
+        assert_traffic(&client, &server, &filters, 2, 0);
+
+        // Payloads larger than FakeTCP's Ethernet-safe symbol limit fall back
+        // to the plain path without breaking delivery.
+        let oversized_a = vec![5; fec::FAKETCP_MAX_SYMBOL_SIZE + 64];
+        let oversized_b = vec![6; fec::FAKETCP_MAX_SYMBOL_SIZE + 64];
+        let before_plain = filters[0].plain_data.load(Ordering::Relaxed);
+        exchange_direction(
+            &client,
+            &server,
+            PacketType::Data,
+            [&oversized_a, &oversized_b],
+        )
+        .await;
+        assert_eq!(
+            filters[0].plain_data.load(Ordering::Relaxed) - before_plain,
+            2
+        );
     }
 }

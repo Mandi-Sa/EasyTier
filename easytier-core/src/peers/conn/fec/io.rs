@@ -149,7 +149,7 @@ async fn writer<F: TunnelFilter + 'static>(
     fec: Arc<PeerConnFec>,
 ) {
     let _close = CloseOnDrop(fec.clone());
-    let mut tx = Tx::new(super::MAX_SYMBOL_SIZE);
+    let mut tx = Tx::new(fec.max_symbol_size());
     let result: Result<(), TunnelError> = async {
         loop {
             let phase = fec.state.lock().phase;

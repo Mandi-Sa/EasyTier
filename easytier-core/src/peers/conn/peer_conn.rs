@@ -29,7 +29,7 @@ use snow::{HandshakeState, params::NoiseParams};
 use crate::foundation::time::{Duration, timeout};
 
 use super::{
-    fec::{PeerConnFec, PeerConnFecIo},
+    fec::{self, PeerConnFec, PeerConnFecIo},
     peer_conn_liveness::{FEATURE as LIVENESS_ECHO_FEATURE, PeerConnLiveness},
     peer_conn_ping::PeerConnPinger,
     peer_session::{PeerSession, PeerSessionAction},
@@ -460,8 +460,14 @@ impl PeerConn {
             .chain(liveness.clone());
         let fec = tunnel_info
             .as_ref()
-            .is_some_and(|info| info.tunnel_type == "udp")
-            .then(|| Arc::new(PeerConnFec::new(&flags, context.udp_fec_metrics())));
+            .and_then(|info| fec::max_symbol_size_for_tunnel(&info.tunnel_type))
+            .map(|max_symbol_size| {
+                Arc::new(PeerConnFec::with_max_symbol_size(
+                    &flags,
+                    context.udp_fec_metrics(),
+                    max_symbol_size,
+                ))
+            });
         let (recv, sink, tunnel_owner): (_, _, Box<dyn Any + Send>) = if let Some(fec) = &fec {
             let mut io = PeerConnFecIo::new(tunnel, filter_chain, fec.clone());
             (io.get_stream(), io.get_sink(), Box::new(io))

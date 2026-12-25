@@ -39,6 +39,20 @@ const QUIC_FEATURE: &str = "udp-fec-quic";
 // This is a datagram limit, not a guarantee about the underlay path MTU.
 const MAX_SYMBOL_SIZE: usize =
     MAX_UDP_SESSION_DATAGRAM_SIZE - UDP_TUNNEL_HEADER_SIZE - wire::REPAIR_HEADER_SIZE;
+// Bound FakeTCP FEC frames to standard 1500-byte Ethernet MTU (minus IPv6 40B,
+// TCP 20B, TCP tunnel header 4B, and repair header 14B) so raw packet sockets
+// never hit EMSGSIZE.
+pub(crate) const FAKETCP_MAX_SYMBOL_SIZE: usize = 1436 - wire::REPAIR_HEADER_SIZE;
+
+pub(crate) fn max_symbol_size_for_tunnel(tunnel_type: &str) -> Option<usize> {
+    if tunnel_type == "udp" {
+        Some(MAX_SYMBOL_SIZE)
+    } else if tunnel_type == "faketcp" || tunnel_type.starts_with("faketcp_") {
+        Some(FAKETCP_MAX_SYMBOL_SIZE)
+    } else {
+        None
+    }
+}
 const DELIVERY_WINDOW: usize = 1024;
 const EARLY_PACKET_LIMIT: usize = 32;
 
@@ -140,10 +154,20 @@ pub(crate) struct PeerConnFec {
     writer_wake: Notify,
     reader_wake: AtomicWaker,
     local_features: Vec<String>,
+    max_symbol_size: usize,
 }
 
 impl PeerConnFec {
+    #[cfg(test)]
     pub(crate) fn new(flags: &Flags, metrics: Option<PeerConnFecMetrics>) -> Self {
+        Self::with_max_symbol_size(flags, metrics, MAX_SYMBOL_SIZE)
+    }
+
+    pub(crate) fn with_max_symbol_size(
+        flags: &Flags,
+        metrics: Option<PeerConnFecMetrics>,
+        max_symbol_size: usize,
+    ) -> Self {
         let mut local_features = vec![FEATURE.to_owned()];
         for (enabled, feature) in [
             (flags.enable_udp_fec, ENABLED_FEATURE),
@@ -157,7 +181,7 @@ impl PeerConnFec {
         Self {
             state: Mutex::new(State {
                 phase: Phase::Waiting,
-                // Every UDP connection can negotiate FEC, but ordinary
+                // Every datagram connection can negotiate FEC, but ordinary
                 // connections do not allocate a decoder or delivery window.
                 rx: None,
                 encode_kcp: flags.enable_udp_fec_kcp,
@@ -168,7 +192,12 @@ impl PeerConnFec {
             writer_wake: Notify::new(),
             reader_wake: AtomicWaker::new(),
             local_features,
+            max_symbol_size: max_symbol_size.min(MAX_SYMBOL_SIZE),
         }
+    }
+
+    pub(crate) fn max_symbol_size(&self) -> usize {
+        self.max_symbol_size
     }
 
     pub(crate) fn local_features(&self) -> &[String] {
