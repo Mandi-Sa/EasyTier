@@ -12,6 +12,11 @@ const BATCH_DELAY: Duration = Duration::from_millis(20);
 const SPARSE_TAIL_MAX_SOURCES: usize = 2;
 const SPARSE_TAIL_STEP: Duration = Duration::from_millis(15);
 const SOURCE_LIFETIME: Duration = Duration::from_millis(160);
+pub(super) const REPLAY_LIMIT: usize = 1024;
+const REPLAY_ALWAYS_ON_PPS: u32 = 200;
+const RECENT_NACK_WINDOW: Duration = Duration::from_secs(10);
+const RETX_STEP: Duration = Duration::from_millis(12);
+const RETX_QUEUE_LIMIT: usize = 128;
 
 /// Target repair percentage relative to source packets (`20` = 20% = 2 repairs per 10 sources).
 /// At low loss (`<= 5%`), stays at the upstream 20% baseline. Above 5%, scales above
@@ -31,13 +36,31 @@ struct Source {
     accepted_at: Instant,
 }
 
+struct ReplayEntry {
+    id: u64,
+    peer: Vec<u8>,
+    accepted_at: Instant,
+    last_retx: Option<Instant>,
+}
+
+struct PendingRetx {
+    id: u64,
+    remaining: u8,
+    next_at: Instant,
+}
+
 pub(super) struct Tx {
     max_symbol_len: usize,
     sources: VecDeque<Source>,
+    replay: VecDeque<ReplayEntry>,
+    pending_retx: VecDeque<PendingRetx>,
+    harq_enabled: bool,
     congestion_guarded: bool,
+    harq_timings: super::HarqTimings,
     tx_pps_window_start: Option<Instant>,
     tx_pps_count: u32,
     recent_tx_pps: u32,
+    last_nack_at: Option<Instant>,
     next_source: u64,
     next_repair: u32,
     exhausted: bool,
@@ -53,10 +76,15 @@ impl Tx {
         Self {
             max_symbol_len: max_symbol_len.min(u16::MAX as usize + 2),
             sources: VecDeque::with_capacity(codec::WINDOW),
+            replay: VecDeque::new(),
+            pending_retx: VecDeque::new(),
+            harq_enabled: false,
             congestion_guarded: false,
+            harq_timings: super::harq_timings(0, 0),
             tx_pps_window_start: None,
             tx_pps_count: 0,
             recent_tx_pps: 0,
+            last_nack_at: None,
             next_source: 0,
             next_repair: 0,
             exhausted: false,
@@ -70,6 +98,18 @@ impl Tx {
 
     pub fn set_loss_rate_pct(&mut self, loss_rate_pct: u32) {
         self.loss_rate_pct = loss_rate_pct.min(100);
+    }
+
+    pub fn set_harq_enabled(&mut self, enabled: bool) {
+        if self.harq_enabled && !enabled {
+            self.replay.clear();
+            self.pending_retx.clear();
+        }
+        self.harq_enabled = enabled;
+    }
+
+    pub fn set_harq_timings(&mut self, timings: super::HarqTimings) {
+        self.harq_timings = timings;
     }
 
     pub fn set_congestion_guarded(&mut self, guarded: bool) {
@@ -95,6 +135,98 @@ impl Tx {
                 self.tx_pps_count = self.tx_pps_count.saturating_add(1);
             }
         }
+    }
+
+    fn should_buffer_replay(&self, now: Instant) -> bool {
+        if !self.harq_enabled {
+            return false;
+        }
+        let eff_pps = self.recent_tx_pps();
+        if eff_pps > self.harq_timings.max_useful_replay_pps {
+            return false;
+        }
+        if self.loss_rate_pct > 0
+            || self
+                .last_nack_at
+                .is_some_and(|at| now.saturating_duration_since(at) <= RECENT_NACK_WINDOW)
+        {
+            return true;
+        }
+        eff_pps <= REPLAY_ALWAYS_ON_PPS
+    }
+
+    pub fn on_nack(&mut self, base_id: u64, bitmap: u64, now: Instant) {
+        if !self.harq_enabled || self.exhausted {
+            return;
+        }
+        self.last_nack_at = Some(now);
+        self.expire(now);
+        let copies: u8 = if self.congestion_guarded {
+            1
+        } else if self.loss_rate_pct >= 35 {
+            3
+        } else if self.loss_rate_pct >= 15 {
+            2
+        } else {
+            1
+        };
+        for bit in 0..64u64 {
+            if (bitmap >> bit) & 1 == 0 {
+                continue;
+            }
+            if self.pending_retx.len() >= RETX_QUEUE_LIMIT {
+                break;
+            }
+            let Some(id) = base_id.checked_add(bit) else {
+                continue;
+            };
+            if self.pending_retx.iter().any(|entry| entry.id == id) {
+                continue;
+            }
+            let Ok(idx) = self.replay.binary_search_by_key(&id, |entry| entry.id) else {
+                continue;
+            };
+            if self.replay[idx]
+                .last_retx
+                .is_some_and(|at| now.saturating_duration_since(at) < self.harq_timings.retx_dedup)
+            {
+                continue;
+            }
+            self.replay[idx].last_retx = Some(now);
+            self.pending_retx.push_back(PendingRetx {
+                id,
+                remaining: copies,
+                next_at: now,
+            });
+        }
+    }
+
+    pub fn take_retransmits(&mut self, now: Instant) -> Vec<ZCPacket> {
+        if !self.harq_enabled || self.pending_retx.is_empty() {
+            return Vec::new();
+        }
+        self.expire(now);
+        let mut frames = Vec::new();
+        let pending_len = self.pending_retx.len();
+        for _ in 0..pending_len {
+            let Some(mut item) = self.pending_retx.pop_front() else {
+                break;
+            };
+            if item.next_at > now {
+                self.pending_retx.push_back(item);
+                continue;
+            }
+            let Ok(idx) = self.replay.binary_search_by_key(&item.id, |entry| entry.id) else {
+                continue;
+            };
+            frames.push(wire::wrap_source_bytes(item.id, &self.replay[idx].peer));
+            item.remaining -= 1;
+            if item.remaining > 0 {
+                item.next_at = now + RETX_STEP;
+                self.pending_retx.push_back(item);
+            }
+        }
+        frames
     }
 
     fn is_sparse_paced(&self) -> bool {
@@ -130,10 +262,20 @@ impl Tx {
         }
         let mut early = (n * pct) / 100;
         let mut tail = (n * pct).div_ceil(100);
-        // Protect sparse interactive bursts under heavy loss without inflating
-        // bulk transfer overhead.
+        // Protect sparse interactive bursts (Ping/SSH) under heavy loss without
+        // inflating bulk transfer overhead.
         if n <= SPARSE_TAIL_MAX_SOURCES && self.loss_rate_pct >= 15 {
-            let floor = if self.loss_rate_pct >= 40 {
+            // When HARQ is negotiated, trim 1 proactive copy to save metered
+            // bandwidth since rare tail misses are recovered selectively via NACK.
+            let floor = if self.harq_enabled {
+                if self.loss_rate_pct >= 40 {
+                    4
+                } else if self.loss_rate_pct >= 25 {
+                    3
+                } else {
+                    2
+                }
+            } else if self.loss_rate_pct >= 40 {
                 5
             } else if self.loss_rate_pct >= 25 {
                 4
@@ -198,6 +340,17 @@ impl Tx {
             accepted_at: now,
         });
         self.note_tx_rate(now);
+        if self.should_buffer_replay(now) {
+            if self.replay.len() == REPLAY_LIMIT {
+                self.replay.pop_front();
+            }
+            self.replay.push_back(ReplayEntry {
+                id,
+                peer: peer.to_vec(),
+                accepted_at: now,
+                last_retx: None,
+            });
+        }
         self.next_source = id + 1;
         // If a new packet arrives after paced tail repairs have already begun for an
         // earlier sparse packet, start a fresh sparse batch so the newcomer gets full
@@ -275,6 +428,8 @@ impl Tx {
         let Some(next_repair) = self.next_repair.checked_add(count as u32) else {
             self.exhausted = true;
             self.sources.clear();
+            self.replay.clear();
+            self.pending_retx.clear();
             self.reset_batch();
             return Vec::new();
         };
@@ -303,6 +458,7 @@ impl Tx {
                     .front()
                     .map(|source| source.accepted_at + SOURCE_LIFETIME),
             )
+            .chain(self.pending_retx.iter().map(|entry| entry.next_at))
             .min()
     }
 
@@ -310,6 +466,13 @@ impl Tx {
         self.sources
             .front()
             .map(|source| source.accepted_at + SOURCE_LIFETIME)
+            .into_iter()
+            .chain(
+                self.replay
+                    .front()
+                    .map(|entry| entry.accepted_at + self.harq_timings.replay_lifetime),
+            )
+            .min()
     }
 
     pub fn expire(&mut self, now: Instant) {
@@ -320,6 +483,7 @@ impl Tx {
         {
             self.sources.pop_front();
         }
+        let mut evicted_replay = false;
         if self
             .tx_pps_window_start
             .is_some_and(|start| now.saturating_duration_since(start) >= Duration::from_secs(2))
@@ -327,6 +491,20 @@ impl Tx {
             self.tx_pps_window_start = None;
             self.tx_pps_count = 0;
             self.recent_tx_pps = 0;
+        }
+        let replay_lifetime = self.harq_timings.replay_lifetime;
+        while self
+            .replay
+            .front()
+            .is_some_and(|entry| entry.accepted_at + replay_lifetime <= now)
+        {
+            self.replay.pop_front();
+            evicted_replay = true;
+        }
+        if evicted_replay && !self.pending_retx.is_empty() {
+            let min_id = self.replay.front().map(|entry| entry.id);
+            self.pending_retx
+                .retain(|item| min_id.is_some_and(|m| item.id >= m));
         }
     }
 
@@ -551,6 +729,8 @@ mod tests {
         let now = Instant::now();
         tx.set_loss_rate_pct(45);
 
+        // Single sparse packet (Ping/SSH) at 45% loss: 1 immediate repair + 4 time-spread
+        // repairs spaced by SPARSE_TAIL_STEP (15/30/45/60ms) to resist micro-bursts.
         accept(&mut tx, 1, now);
         assert_eq!(tx.take_repairs(now).len(), 1);
         for step in 1..=4 {
@@ -559,6 +739,7 @@ mod tests {
         }
         assert!(tx.take_repairs(now + SPARSE_TAIL_STEP * 5).is_empty());
 
+        // Mid-tier loss (25-39%): 1 immediate + 3 paced tail repairs (5 copies total).
         let mut tx_mid = Tx::new(1400);
         tx_mid.set_loss_rate_pct(25);
         accept(&mut tx_mid, 1, now);
@@ -568,6 +749,7 @@ mod tests {
         }
         assert!(tx_mid.take_repairs(now + SPARSE_TAIL_STEP * 4).is_empty());
 
+        // Mid-batch loss recovery (45% -> 0%) must not underflow.
         let t1 = now + Duration::from_millis(50);
         for id in 0..4 {
             accept(&mut tx, id, t1);
@@ -578,6 +760,7 @@ mod tests {
         assert!(tx.take_repairs(t1).is_empty());
         assert!(tx.take_repairs(t1 + BATCH_DELAY).is_empty());
 
+        // Continuous 20-source stream at 45% loss recovers dropped frames with standard Decoder.
         let mut tx = Tx::new(1400);
         let mut rx = codec::Decoder::new(1400);
         tx.set_loss_rate_pct(45);
@@ -587,11 +770,13 @@ mod tests {
             let at = t2 + Duration::from_millis(id as u64);
             let pkt = source(id as u8);
             tx.accepted(id as u64, pkt.tunnel_payload(), at);
+            // Drop ~40% of originals deterministically (ids where id % 5 < 2).
             if id % 5 >= 2 {
                 rx.source(id as u64, pkt.tunnel_payload(), at);
                 delivered.insert(id as u64);
             }
             for (r_idx, repair) in tx.take_repairs(at).into_iter().enumerate() {
+                // Also drop ~40% of repairs.
                 if (id + r_idx) % 5 >= 2 {
                     let (first, count, sequence, symbol) = wire::parse_repair(&repair, 1400).unwrap();
                     rx.repair(first, count, sequence, symbol, at);
@@ -628,5 +813,131 @@ mod tests {
                 prev_tail = tail;
             }
         }
+    }
+
+    #[test]
+    fn nack_replays_paced_copies_and_deduplicates_within_window() {
+        let mut tx = Tx::new(1400);
+        tx.set_harq_enabled(true);
+        tx.set_loss_rate_pct(40);
+        let now = Instant::now();
+        accept(&mut tx, 0, now);
+        accept(&mut tx, 1, now);
+        tx.on_nack(0, 0b10, now);
+        // Duplicate NACK inside RETX_DEDUP_WINDOW is ignored.
+        tx.on_nack(0, 0b10, now + Duration::from_millis(10));
+        let first = tx.take_retransmits(now);
+        assert_eq!(first.len(), 1);
+        assert_eq!(wire::parse_source(&first[0], 1400).unwrap().0, 1);
+        assert!(tx.take_retransmits(now + Duration::from_millis(5)).is_empty());
+        assert_eq!(tx.take_retransmits(now + RETX_STEP).len(), 1);
+        assert_eq!(tx.take_retransmits(now + RETX_STEP * 2).len(), 1);
+        assert!(tx.take_retransmits(now + RETX_STEP * 3).is_empty());
+
+        // After adaptive retx_dedup passes, a retry NACK is honored.
+        let retry_at = now + tx.harq_timings.retx_dedup;
+        tx.on_nack(0, 0b10, retry_at);
+        assert_eq!(tx.take_retransmits(retry_at).len(), 1);
+    }
+
+    #[test]
+    fn replay_ring_respects_lifetime_and_capacity() {
+        let mut tx = Tx::new(1400);
+        tx.set_harq_enabled(true);
+        tx.set_loss_rate_pct(20);
+        let now = Instant::now();
+        for id in 0..(REPLAY_LIMIT as u64 + 10) {
+            accept(&mut tx, id as u8, now);
+            let _ = tx.take_repairs(now);
+        }
+        assert_eq!(tx.replay.len(), REPLAY_LIMIT);
+        // Oldest 10 IDs were evicted.
+        tx.on_nack(0, 0b1111_1111_11, now);
+        assert!(tx.take_retransmits(now).is_empty());
+        tx.on_nack(10, 0b1, now);
+        assert_eq!(tx.take_retransmits(now).len(), 1);
+
+        tx.expire(now + tx.harq_timings.replay_lifetime);
+        assert!(tx.replay.is_empty());
+        assert!(tx.pending_retx.is_empty());
+    }
+
+    #[test]
+    fn harq_timings_scales_across_lan_wifi_163_and_satellite_rtts() {
+        for (srtt, var) in [(5, 1), (20, 5), (120, 10), (180, 35), (250, 20), (400, 40)] {
+            let t = super::super::harq_timings(srtt, var);
+            assert!(t.retry_delay > Duration::from_millis(srtt as u64));
+            let round2_arrival = t.initial_delay + t.retry_delay + Duration::from_millis((srtt / 2) as u64);
+            assert!(
+                round2_arrival < t.replay_lifetime,
+                "rtt={srtt} var={var}: round2={round2_arrival:?} >= replay={:?}",
+                t.replay_lifetime
+            );
+        }
+        // Low-RTT Wi-Fi reacts much faster than high-RTT satellite.
+        let wifi = super::super::harq_timings(20, 5);
+        let sat = super::super::harq_timings(400, 40);
+        assert!(wifi.initial_delay < sat.initial_delay);
+        assert!(wifi.retry_delay < sat.retry_delay);
+    }
+
+    #[test]
+    fn replay_buffer_bypasses_clean_high_rate_and_overspeed_links() {
+        let now = Instant::now();
+        // Clean link (0% loss): buffers interactive <=200 pps, bypasses >200 pps.
+        let mut clean = Tx::new(1400);
+        clean.set_harq_enabled(true);
+        for id in 0..250u64 {
+            accept(&mut clean, id as u8, now);
+            let _ = clean.take_repairs(now);
+        }
+        assert_eq!(clean.replay.len(), REPLAY_ALWAYS_ON_PPS as usize);
+
+        // Lossy high-RTT link exceeding max_useful_replay_pps skips replay churn.
+        let mut fast = Tx::new(1400);
+        fast.set_harq_enabled(true);
+        fast.set_loss_rate_pct(20);
+        let sat = super::super::harq_timings(400, 20);
+        fast.set_harq_timings(sat);
+        fast.recent_tx_pps = sat.max_useful_replay_pps + 500;
+        accept(&mut fast, 0, now);
+        assert!(fast.replay.is_empty());
+    }
+
+    #[test]
+    fn harq_assisted_sparse_floor_trims_overhead_while_preserving_legacy() {
+        let mut legacy = Tx::new(1400);
+        let mut harq = Tx::new(1400);
+        harq.set_harq_enabled(true);
+        for (loss, exp_legacy, exp_harq) in [(15, 3, 2), (25, 4, 3), (40, 5, 4)] {
+            legacy.set_loss_rate_pct(loss);
+            harq.set_loss_rate_pct(loss);
+            legacy.batch_sources = 1;
+            harq.batch_sources = 1;
+            assert_eq!(legacy.repair_targets().1, exp_legacy);
+            assert_eq!(harq.repair_targets().1, exp_harq);
+        }
+    }
+
+    #[test]
+    fn congestion_guard_caps_bulk_fec_and_harq_copies_only() {
+        let mut tx = Tx::new(1400);
+        tx.set_harq_enabled(true);
+        tx.set_loss_rate_pct(45);
+        tx.set_congestion_guarded(true);
+
+        // Bulk batch capped at 30% (3 repairs per 10 sources instead of 15).
+        tx.batch_sources = BATCH_SIZE;
+        assert_eq!(tx.repair_targets().1, 3);
+        tx.batch_sources = 5;
+        assert_eq!(tx.repair_targets().1, 2);
+
+        // HARQ NACK replay capped to 1 copy under self-congestion.
+        tx.batch_sources = 0;
+        let now = Instant::now();
+        accept(&mut tx, 0, now);
+        tx.on_nack(0, 0b1, now);
+        assert_eq!(tx.take_retransmits(now).len(), 1);
+        assert!(tx.take_retransmits(now + RETX_STEP).is_empty());
     }
 }

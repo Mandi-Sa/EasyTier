@@ -13,7 +13,7 @@ mod tests;
 mod bench;
 
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
 };
 
@@ -35,6 +35,51 @@ pub(crate) use io::PeerConnFecIo;
 
 pub(crate) const FEATURE: &str = "udp-fec-v1";
 pub(crate) const FEEDBACK_FEATURE: &str = "udp-fec-feedback-v1";
+pub(crate) const HARQ_FEATURE: &str = "udp-fec-harq-v1";
+const NACK_COALESCE_INTERVAL: Duration = Duration::from_millis(20);
+const NACK_MAX_ROUNDS: u8 = 2;
+const NACK_TRACK_LIMIT: usize = 128;
+const INCOMING_NACK_LIMIT: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct HarqTimings {
+    pub initial_delay: Duration,
+    pub retry_delay: Duration,
+    pub max_age: Duration,
+    pub replay_lifetime: Duration,
+    pub retx_dedup: Duration,
+    pub max_useful_replay_pps: u32,
+}
+
+/// Derive HARQ timers and replay-rate cutoff from live smoothed RTT and jitter
+/// so low-RTT LAN/Wi-Fi, medium-RTT links, and high-RTT intercontinental/satellite
+/// paths all operate without hardcoded RTT assumptions.
+pub(super) fn harq_timings(srtt_ms: u32, rttvar_ms: u32) -> HarqTimings {
+    let rtt = if srtt_ms == 0 {
+        100
+    } else {
+        srtt_ms.clamp(5, 1000)
+    };
+    let var = if srtt_ms == 0 && rttvar_ms == 0 {
+        25
+    } else {
+        rttvar_ms.min(250)
+    };
+    let init_ms = (20 + var.saturating_mul(3) + rtt / 4).clamp(40, 200);
+    let retry_ms = (rtt + rtt / 4 + var.saturating_mul(2) + 30).clamp(60, 800);
+    let max_age_ms = (init_ms + retry_ms + rtt + 100).clamp(350, 1800);
+    let replay_ms = (max_age_ms + rtt / 2 + 100).clamp(450, 2000);
+    let dedup_ms = (rtt / 2).clamp(25, 150);
+    let max_useful_replay_pps = (send::REPLAY_LIMIT as u32 * 1000) / rtt.max(20);
+    HarqTimings {
+        initial_delay: Duration::from_millis(init_ms as u64),
+        retry_delay: Duration::from_millis(retry_ms as u64),
+        max_age: Duration::from_millis(max_age_ms as u64),
+        replay_lifetime: Duration::from_millis(replay_ms as u64),
+        retx_dedup: Duration::from_millis(dedup_ms as u64),
+        max_useful_replay_pps,
+    }
+}
 const ENABLED_FEATURE: &str = "udp-fec-enabled";
 const KCP_FEATURE: &str = "udp-fec-kcp";
 const QUIC_FEATURE: &str = "udp-fec-quic";
@@ -300,11 +345,180 @@ impl RxLossTracker {
     }
 }
 
+struct MissingEntry {
+    expires_at: Instant,
+    next_nack_at: Instant,
+    rounds: u8,
+}
+
+struct NackTracker {
+    highest_seen: Option<u64>,
+    missing: BTreeMap<u64, MissingEntry>,
+    recently_nacked: DeliveryWindow,
+    last_emit_at: Option<Instant>,
+}
+
+impl NackTracker {
+    fn new() -> Self {
+        Self {
+            highest_seen: None,
+            missing: BTreeMap::new(),
+            recently_nacked: DeliveryWindow::new(),
+            last_emit_at: None,
+        }
+    }
+
+    fn record_missing(
+        &mut self,
+        id: u64,
+        now: Instant,
+        delivered: &DeliveryWindow,
+        timings: HarqTimings,
+    ) {
+        if delivered.contains(id) || self.missing.contains_key(&id) {
+            return;
+        }
+        while self.missing.len() >= NACK_TRACK_LIMIT {
+            let Some(&oldest) = self.missing.keys().next() else {
+                break;
+            };
+            self.missing.remove(&oldest);
+        }
+        self.missing.insert(
+            id,
+            MissingEntry {
+                expires_at: now + timings.max_age,
+                next_nack_at: now + timings.initial_delay,
+                rounds: 0,
+            },
+        );
+    }
+
+    fn observe_id(
+        &mut self,
+        id: u64,
+        include_self: bool,
+        now: Instant,
+        delivered: &DeliveryWindow,
+        timings: HarqTimings,
+    ) {
+        match self.highest_seen {
+            None => {
+                self.highest_seen = Some(id);
+                if include_self {
+                    self.record_missing(id, now, delivered, timings);
+                }
+            }
+            Some(prev) if id > prev => {
+                self.highest_seen = Some(id);
+                let start = if id - prev > 64 { id - 64 } else { prev + 1 };
+                for mid in start..id {
+                    self.record_missing(mid, now, delivered, timings);
+                }
+                if include_self {
+                    self.record_missing(id, now, delivered, timings);
+                }
+            }
+            Some(_) => {
+                if include_self {
+                    self.record_missing(id, now, delivered, timings);
+                }
+            }
+        }
+    }
+
+    fn mark_delivered(&mut self, id: u64) {
+        self.missing.remove(&id);
+    }
+
+    fn was_nacked(&self, id: u64) -> bool {
+        self.recently_nacked.contains(id)
+    }
+
+    fn expire(&mut self, now: Instant) {
+        self.missing
+            .retain(|_, entry| entry.expires_at > now && entry.rounds < NACK_MAX_ROUNDS);
+    }
+
+    fn expiry_deadline(&self) -> Option<Instant> {
+        self.missing.values().map(|entry| entry.expires_at).min()
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        let earliest = self
+            .missing
+            .values()
+            .filter(|entry| entry.rounds < NACK_MAX_ROUNDS)
+            .map(|entry| entry.next_nack_at)
+            .min()?;
+        match self.last_emit_at {
+            Some(last) => Some(earliest.max(last + NACK_COALESCE_INTERVAL)),
+            None => Some(earliest),
+        }
+    }
+
+    fn take_due_nacks(
+        &mut self,
+        now: Instant,
+        reverse_loss_pct: u32,
+        timings: HarqTimings,
+    ) -> Vec<ZCPacket> {
+        self.expire(now);
+        if self
+            .last_emit_at
+            .is_some_and(|last| last + NACK_COALESCE_INTERVAL > now)
+        {
+            return Vec::new();
+        }
+        let due_ids: Vec<u64> = self
+            .missing
+            .iter()
+            .filter(|(_, entry)| entry.next_nack_at <= now && entry.rounds < NACK_MAX_ROUNDS)
+            .map(|(&id, _)| id)
+            .collect();
+        if due_ids.is_empty() {
+            return Vec::new();
+        }
+        self.last_emit_at = Some(now);
+        let copies = if reverse_loss_pct >= 15 { 2 } else { 1 };
+        let mut frames = Vec::new();
+        let mut idx = 0usize;
+        while idx < due_ids.len() {
+            let base_id = due_ids[idx];
+            if base_id == u64::MAX {
+                break;
+            }
+            let mut bitmap = 0u64;
+            while idx < due_ids.len() && due_ids[idx] - base_id < 64 {
+                let id = due_ids[idx];
+                bitmap |= 1u64 << (id - base_id);
+                self.recently_nacked.insert(id);
+                if let Some(entry) = self.missing.get_mut(&id) {
+                    entry.rounds += 1;
+                    if entry.rounds >= NACK_MAX_ROUNDS {
+                        self.missing.remove(&id);
+                    } else {
+                        entry.next_nack_at = now + timings.retry_delay;
+                    }
+                }
+                idx += 1;
+            }
+            if bitmap != 0 {
+                for _ in 0..copies {
+                    frames.push(wire::wrap_nack(base_id, bitmap));
+                }
+            }
+        }
+        frames
+    }
+}
+
 struct Rx {
     decoder: codec::Decoder,
     delivered: DeliveryWindow,
     early: VecDeque<(Instant, ZCPacket)>,
     loss_tracker: RxLossTracker,
+    nack_tracker: NackTracker,
 }
 
 impl Rx {
@@ -314,6 +528,7 @@ impl Rx {
             delivered: DeliveryWindow::new(),
             early: VecDeque::new(),
             loss_tracker: RxLossTracker::new(Instant::now()),
+            nack_tracker: NackTracker::new(),
         }
     }
 }
@@ -323,6 +538,8 @@ struct State {
     rx: Option<Rx>,
     encode_kcp: bool,
     encode_quic: bool,
+    harq_enabled: bool,
+    harq_timings: HarqTimings,
     baseline_rtt_ms: u32,
     latest_rtt_ms: u32,
     feedback_headroom_pct: u32,
@@ -331,6 +548,7 @@ struct State {
     prev_feedback: Option<(u8, u8, u32)>,
     backfire_streak: u8,
     guard_clear_streak: u8,
+    incoming_nacks: VecDeque<(u64, u64)>,
     stats: PeerConnFecStats,
     metrics: Option<PeerConnFecMetrics>,
 }
@@ -376,6 +594,7 @@ pub(crate) struct PeerConnFec {
     rttvar_ms: AtomicU32,
     tx_pps: AtomicU32,
     feedback_enabled: AtomicBool,
+    harq_enabled: AtomicBool,
     congestion_guarded: AtomicBool,
 }
 
@@ -390,7 +609,11 @@ impl PeerConnFec {
         metrics: Option<PeerConnFecMetrics>,
         max_symbol_size: usize,
     ) -> Self {
-        let mut local_features = vec![FEATURE.to_owned(), FEEDBACK_FEATURE.to_owned()];
+        let mut local_features = vec![
+            FEATURE.to_owned(),
+            FEEDBACK_FEATURE.to_owned(),
+            HARQ_FEATURE.to_owned(),
+        ];
         for (enabled, feature) in [
             (flags.enable_udp_fec, ENABLED_FEATURE),
             (flags.enable_udp_fec_kcp, KCP_FEATURE),
@@ -408,6 +631,8 @@ impl PeerConnFec {
                 rx: None,
                 encode_kcp: flags.enable_udp_fec_kcp,
                 encode_quic: flags.enable_udp_fec_quic,
+                harq_enabled: false,
+                harq_timings: harq_timings(0, 0),
                 baseline_rtt_ms: 0,
                 latest_rtt_ms: 0,
                 feedback_headroom_pct: 0,
@@ -416,6 +641,7 @@ impl PeerConnFec {
                 prev_feedback: None,
                 backfire_streak: 0,
                 guard_clear_streak: 0,
+                incoming_nacks: VecDeque::new(),
                 stats: PeerConnFecStats::default(),
                 metrics,
             }),
@@ -428,6 +654,7 @@ impl PeerConnFec {
             rttvar_ms: AtomicU32::new(0),
             tx_pps: AtomicU32::new(0),
             feedback_enabled: AtomicBool::new(false),
+            harq_enabled: AtomicBool::new(false),
             congestion_guarded: AtomicBool::new(false),
         }
     }
@@ -444,6 +671,28 @@ impl PeerConnFec {
         self.feedback_enabled.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn needs_frequent_feedback(&self, now: Instant) -> bool {
+        let state = self.state.lock();
+        if state.phase != Phase::Active {
+            return false;
+        }
+        if self.loss_rate_pct() > 0 {
+            return true;
+        }
+        state
+            .last_data_at
+            .is_some_and(|at| now.saturating_duration_since(at) <= IDLE_FEEDBACK_HOLD)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn note_data_activity(&self, now: Instant) {
+        self.state.lock().last_data_at = Some(now);
+    }
+
+    pub(crate) fn harq_enabled(&self) -> bool {
+        self.harq_enabled.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn update_rtt_estimate(
         &self,
         srtt_us: u32,
@@ -456,6 +705,7 @@ impl PeerConnFec {
         self.srtt_ms.store(srtt_ms, Ordering::Relaxed);
         self.rttvar_ms.store(rttvar_ms, Ordering::Relaxed);
         let mut state = self.state.lock();
+        state.harq_timings = harq_timings(srtt_ms, rttvar_ms);
         state.baseline_rtt_ms = baseline_us / 1000;
         state.latest_rtt_ms = latest_rtt_us / 1000;
     }
@@ -466,6 +716,37 @@ impl PeerConnFec {
 
     pub(super) fn congestion_guarded(&self) -> bool {
         self.congestion_guarded.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn harq_timings(&self) -> HarqTimings {
+        harq_timings(
+            self.srtt_ms.load(Ordering::Relaxed),
+            self.rttvar_ms.load(Ordering::Relaxed),
+        )
+    }
+
+    fn take_incoming_nacks(&self) -> Vec<(u64, u64)> {
+        let mut state = self.state.lock();
+        if state.incoming_nacks.is_empty() {
+            return Vec::new();
+        }
+        state.incoming_nacks.drain(..).collect()
+    }
+
+    fn take_due_nacks(&self, now: Instant) -> Vec<ZCPacket> {
+        if !self.harq_enabled() {
+            return Vec::new();
+        }
+        let reverse_loss = self.loss_rate_pct();
+        let mut state = self.state.lock();
+        if state.phase != Phase::Active || !state.harq_enabled {
+            return Vec::new();
+        }
+        let timings = state.harq_timings;
+        let Some(rx) = state.rx.as_mut() else {
+            return Vec::new();
+        };
+        rx.nack_tracker.take_due_nacks(now, reverse_loss, timings)
     }
 
     pub(crate) fn rx_feedback_snapshot(&self, now: Instant) -> Option<(u8, u8)> {
@@ -573,24 +854,6 @@ impl PeerConnFec {
             .store(ping_loss_pct.min(100), Ordering::Relaxed);
     }
 
-    pub(crate) fn needs_frequent_feedback(&self, now: Instant) -> bool {
-        let state = self.state.lock();
-        if state.phase != Phase::Active {
-            return false;
-        }
-        if self.loss_rate_pct() > 0 {
-            return true;
-        }
-        state
-            .last_data_at
-            .is_some_and(|at| now.saturating_duration_since(at) <= IDLE_FEEDBACK_HOLD)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn note_data_activity(&self, now: Instant) {
-        self.state.lock().last_data_at = Some(now);
-    }
-
     pub(crate) fn is_active(&self) -> bool {
         self.state.lock().phase == Phase::Active
     }
@@ -620,10 +883,15 @@ impl PeerConnFec {
             state.stats.active = true;
             let feedback = features.iter().any(|feature| feature == FEEDBACK_FEATURE);
             self.feedback_enabled.store(feedback, Ordering::Relaxed);
+            let harq = features.iter().any(|feature| feature == HARQ_FEATURE);
+            state.harq_enabled = harq;
+            self.harq_enabled.store(harq, Ordering::Relaxed);
         } else {
             state.phase = Phase::Disabled;
             state.rx = None;
+            state.harq_enabled = false;
             self.feedback_enabled.store(false, Ordering::Relaxed);
+            self.harq_enabled.store(false, Ordering::Relaxed);
         }
         drop(state);
         self.writer_wake.notify_one();
@@ -666,9 +934,14 @@ impl PeerConnFec {
         self.writer_wake.notify_one();
     }
 
-    fn deadline(&self) -> Option<Instant> {
+    fn expiry_deadline(&self) -> Option<Instant> {
         let state = self.state.lock();
         let rx = state.rx.as_ref()?;
+        let nack_expiry = if state.harq_enabled {
+            rx.nack_tracker.expiry_deadline()
+        } else {
+            None
+        };
         rx.decoder
             .deadline()
             .into_iter()
@@ -677,6 +950,31 @@ impl PeerConnFec {
                     .front()
                     .map(|(at, _)| *at + codec::RECOVERY_LIFETIME),
             )
+            .chain(nack_expiry)
+            .min()
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        let state = self.state.lock();
+        let rx = state.rx.as_ref()?;
+        let (nack_expiry, nack_next) = if state.harq_enabled {
+            (
+                rx.nack_tracker.expiry_deadline(),
+                rx.nack_tracker.next_deadline(),
+            )
+        } else {
+            (None, None)
+        };
+        rx.decoder
+            .deadline()
+            .into_iter()
+            .chain(
+                rx.early
+                    .front()
+                    .map(|(at, _)| *at + codec::RECOVERY_LIFETIME),
+            )
+            .chain(nack_expiry)
+            .chain(nack_next)
             .min()
     }
 
@@ -684,6 +982,7 @@ impl PeerConnFec {
         let mut state = self.state.lock();
         if let Some(rx) = state.rx.as_mut() {
             rx.decoder.expire(now);
+            rx.nack_tracker.expire(now);
             while rx
                 .early
                 .front()
@@ -696,7 +995,10 @@ impl PeerConnFec {
 
     fn receive(&self, packet: ZCPacket, now: Instant) -> Option<ZCPacket> {
         let mut state = self.state.lock();
-        if wire::classify(&packet) == wire::FrameKind::Invalid {
+        let kind = wire::classify(&packet);
+        if kind == wire::FrameKind::Invalid
+            || (kind == wire::FrameKind::Nack && !state.harq_enabled)
+        {
             state.stats.invalid_packets += 1;
             return None;
         }
@@ -723,9 +1025,26 @@ impl PeerConnFec {
     }
 
     fn decode(state: &mut State, packet: ZCPacket, now: Instant) -> Option<ZCPacket> {
+        let kind = wire::classify(&packet);
+        if kind == wire::FrameKind::Nack {
+            if !state.harq_enabled {
+                return None;
+            }
+            let Some((base_id, bitmap)) = wire::parse_nack(&packet) else {
+                state.stats.invalid_packets += 1;
+                return None;
+            };
+            if state.incoming_nacks.len() < INCOMING_NACK_LIMIT {
+                state.incoming_nacks.push_back((base_id, bitmap));
+            }
+            return None;
+        }
+        let harq_enabled = state.harq_enabled;
+        let timings = state.harq_timings;
         let rx = state.rx.as_mut()?;
         rx.decoder.expire(now);
-        if wire::classify(&packet) == wire::FrameKind::Source {
+        rx.nack_tracker.expire(now);
+        if kind == wire::FrameKind::Source {
             let Some((id, peer)) = wire::parse_source(&packet, MAX_SYMBOL_SIZE) else {
                 state.stats.invalid_packets += 1;
                 return None;
@@ -738,9 +1057,16 @@ impl PeerConnFec {
                     .rx_source_bytes
                     .add(packet.tunnel_payload().len() as u64);
             }
-            rx.loss_tracker.on_source(id, now, &rx.delivered, false);
+            let was_nacked = harq_enabled && rx.nack_tracker.was_nacked(id);
+            rx.loss_tracker.on_source(id, now, &rx.delivered, was_nacked);
             rx.decoder.source(id, peer, now);
-            if rx.delivered.insert(id) {
+            let is_new = rx.delivered.insert(id);
+            if harq_enabled {
+                rx.nack_tracker
+                    .observe_id(id, false, now, &rx.delivered, timings);
+                rx.nack_tracker.mark_delivered(id);
+            }
+            if is_new {
                 wire::restore_peer(peer)
             } else {
                 state.stats.duplicates += 1;
@@ -762,6 +1088,10 @@ impl PeerConnFec {
             let last = first + (count - 1) as u64;
             rx.loss_tracker.on_repair(last, repair, now, &rx.delivered);
             rx.decoder.repair(first, count, repair, symbol, now);
+            if harq_enabled {
+                rx.nack_tracker
+                    .observe_id(last, true, now, &rx.delivered, timings);
+            }
             None
         }
     }
@@ -771,6 +1101,7 @@ impl PeerConnFec {
         if state.phase != Phase::Active {
             return None;
         }
+        let harq_enabled = state.harq_enabled;
         loop {
             let rx = state.rx.as_mut()?;
             rx.decoder.expire(now);
@@ -779,6 +1110,9 @@ impl PeerConnFec {
                     continue;
                 };
                 if rx.delivered.insert(id) {
+                    if harq_enabled {
+                        rx.nack_tracker.mark_delivered(id);
+                    }
                     state.stats.recovered += 1;
                     if let Some(metrics) = &state.metrics {
                         metrics.recovered.inc();

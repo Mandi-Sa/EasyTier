@@ -611,29 +611,33 @@ async fn failed_write_closes_receive_stream_and_does_not_commit_source() {
     assert!(sender.send(source(2, 32)).await.is_err());
 }
 
-
 #[test]
 fn rx_loss_tracker_measures_one_way_wire_and_residual_loss() {
     use super::{DeliveryWindow, RxLossTracker};
     let now = Instant::now();
     let mut delivered = DeliveryWindow::new();
     let mut tracker = RxLossTracker::new(now);
+    // Receive 60 of 100 sources (40% drop), mark 70 of 100 delivered (30% residual after audit).
     for id in 0..100u64 {
         if id % 5 >= 2 {
             delivered.insert(id);
             tracker.on_source(id, now, &delivered, false);
         } else if id % 10 == 0 {
+            // Simulate recovered source that never arrived raw on wire.
             delivered.insert(id);
         }
     }
     let (wire_before, _) = tracker.snapshot(now, &delivered).unwrap();
     assert!((38..=42).contains(&wire_before), "wire_before={wire_before}");
+    // Wait past RECOVERY_LIFETIME so pending audit resolves.
     let (wire_after, residual_after) = tracker
         .snapshot(now + codec::RECOVERY_LIFETIME, &delivered)
         .unwrap();
     assert!((38..=42).contains(&wire_after), "wire_after={wire_after}");
+    // First source seen on wire is id=2 (98 audited ids: 29 missed -> 29%).
     assert_eq!(residual_after, 29);
 
+    // Confirm out-of-order repair frames never inflate wire loss.
     let mut rt = RxLossTracker::new(now);
     let d = DeliveryWindow::new();
     rt.on_repair(0, 10, now, &d);
@@ -654,14 +658,204 @@ fn closed_loop_feedback_adjusts_headroom_and_falls_back_when_idle() {
     );
     fec.set_remote_features(&[FEATURE.to_owned(), super::FEEDBACK_FEATURE.to_owned()]);
     let t0 = Instant::now();
+    // Residual loss boosts headroom gently without exploding p/(1-p).
     fec.apply_remote_feedback(30, 5, t0);
     assert_eq!(fec.loss_rate_pct(), 35);
+    // Clean feedback decays headroom smoothly by 3% per report.
     fec.apply_remote_feedback(30, 0, t0 + Duration::from_secs(1));
     assert_eq!(fec.loss_rate_pct(), 32);
+    // Fresh feedback suppresses stale ping loss updates.
     fec.set_ping_loss_rate_pct(80, t0 + Duration::from_secs(3));
     assert_eq!(fec.loss_rate_pct(), 32);
+    // After 6s idle fallback window, ping loss resumes control.
     fec.set_ping_loss_rate_pct(12, t0 + Duration::from_secs(8));
     assert_eq!(fec.loss_rate_pct(), 12);
+}
+
+struct DropFilterSink {
+    inner: Pin<Box<dyn Sink<ZCPacket, Error = TunnelError> + Send>>,
+    drop_pred: Arc<dyn Fn(&ZCPacket) -> bool + Send + Sync>,
+    saw_nack: Arc<AtomicBool>,
+}
+
+impl Sink<ZCPacket> for DropFilterSink {
+    type Error = TunnelError;
+
+    fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.as_mut().poll_ready(cx)
+    }
+
+    fn start_send(mut self: Pin<&mut Self>, item: ZCPacket) -> Result<(), Self::Error> {
+        if wire::classify(&item) == wire::FrameKind::Nack {
+            self.saw_nack.store(true, Ordering::Relaxed);
+        }
+        if (self.drop_pred)(&item) {
+            return Ok(());
+        }
+        self.inner.as_mut().start_send(item)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.as_mut().poll_flush(cx)
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.as_mut().poll_close(cx)
+    }
+}
+
+struct DropFilterTunnel {
+    pair: std::sync::Mutex<Option<SplitTunnel>>,
+    info: Option<TunnelInfo>,
+}
+
+impl Tunnel for DropFilterTunnel {
+    fn split(&self) -> SplitTunnel {
+        self.pair.lock().unwrap().take().unwrap()
+    }
+
+    fn info(&self) -> Option<TunnelInfo> {
+        self.info.clone()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn harq_nack_recovers_dropped_source_and_all_repairs_once() {
+    use crate::tunnel::ring::create_ring_tunnel_pair;
+
+    let (raw_tx, raw_rx) = create_ring_tunnel_pair();
+    let (tx_stream, tx_sink) = raw_tx.split();
+    let (rx_stream, rx_sink) = raw_rx.split();
+
+    let dropped_once = Arc::new(AtomicBool::new(false));
+    let dropped_once_clone = dropped_once.clone();
+    let saw_nack_from_tx = Arc::new(AtomicBool::new(false));
+    let saw_nack_from_rx = Arc::new(AtomicBool::new(false));
+
+    let tx_tun = Box::new(DropFilterTunnel {
+        pair: std::sync::Mutex::new(Some((
+            tx_stream,
+            Box::pin(DropFilterSink {
+                inner: tx_sink,
+                drop_pred: Arc::new(move |pkt| match wire::classify(pkt) {
+                    wire::FrameKind::Repair => true,
+                    wire::FrameKind::Source => {
+                        wire::parse_source(pkt, MAX_SYMBOL_SIZE).is_some_and(|(id, _)| {
+                            id == 1 && !dropped_once_clone.swap(true, Ordering::Relaxed)
+                        })
+                    }
+                    _ => false,
+                }),
+                saw_nack: saw_nack_from_tx,
+            }),
+        ))),
+        info: Some(TunnelInfo {
+            tunnel_type: "udp".to_owned(),
+            ..Default::default()
+        }),
+    });
+    let rx_tun = Box::new(DropFilterTunnel {
+        pair: std::sync::Mutex::new(Some((
+            rx_stream,
+            Box::pin(DropFilterSink {
+                inner: rx_sink,
+                drop_pred: Arc::new(|_| false),
+                saw_nack: saw_nack_from_rx.clone(),
+            }),
+        ))),
+        info: Some(TunnelInfo {
+            tunnel_type: "udp".to_owned(),
+            ..Default::default()
+        }),
+    });
+
+    let make_harq = |tun| {
+        let fec = Arc::new(PeerConnFec::new(
+            &Flags {
+                enable_udp_fec: true,
+                ..Default::default()
+            },
+            None,
+        ));
+        fec.set_remote_features(&[
+            FEATURE.to_owned(),
+            super::FEEDBACK_FEATURE.to_owned(),
+            super::HARQ_FEATURE.to_owned(),
+        ]);
+        (PeerConnFecIo::new(tun, EmptyFilter, fec.clone()), fec)
+    };
+    let (mut tx_io, tx_fec) = make_harq(tx_tun);
+    let (mut rx_io, _rx_fec) = make_harq(rx_tun);
+    let mut tx_in = tx_io.get_stream();
+    let tx_drain = tokio::spawn(async move { while tx_in.next().await.is_some() {} });
+    let mut rx_in = rx_io.get_stream();
+    let tx_out = tx_io.get_sink();
+
+    tx_out.send(source(0, 64)).await.unwrap();
+    tx_out.send(source(1, 64)).await.unwrap();
+    tx_out.send(source(2, 64)).await.unwrap();
+    assert_eq!(next(&mut rx_in).await.payload()[0], 0);
+    assert_eq!(next(&mut rx_in).await.payload()[0], 2);
+
+    // Advance virtual time past NACK_INITIAL_DELAY so receiver NACKs missing id=1.
+    tokio::time::advance(super::harq_timings(0, 0).initial_delay + Duration::from_millis(25)).await;
+    let recovered = next(&mut rx_in).await;
+    assert_eq!(recovered.payload()[0], 1);
+    assert!(saw_nack_from_rx.load(Ordering::Relaxed));
+    assert!(tx_fec.stats().tx_repairs >= 1);
+
+    // Extra copies must be deduplicated cleanly.
+    tokio::time::advance(Duration::from_millis(50)).await;
+    assert!(timeout(Duration::from_millis(20), rx_in.next()).await.is_err());
+
+    // Legacy peer without HARQ_FEATURE emits zero NACK frames.
+    let (leg_a, leg_b) = create_ring_tunnel_pair();
+    let (leg_a_s, leg_a_k) = leg_a.split();
+    let (leg_b_s, leg_b_k) = leg_b.split();
+    let leg_saw_nack = Arc::new(AtomicBool::new(false));
+    let leg_rx_tun = Box::new(DropFilterTunnel {
+        pair: std::sync::Mutex::new(Some((
+            leg_b_s,
+            Box::pin(DropFilterSink {
+                inner: leg_b_k,
+                drop_pred: Arc::new(|_| false),
+                saw_nack: leg_saw_nack.clone(),
+            }),
+        ))),
+        info: Some(TunnelInfo {
+            tunnel_type: "udp".to_owned(),
+            ..Default::default()
+        }),
+    });
+    let leg_tx_tun = Box::new(DropFilterTunnel {
+        pair: std::sync::Mutex::new(Some((
+            leg_a_s,
+            Box::pin(DropFilterSink {
+                inner: leg_a_k,
+                drop_pred: Arc::new(|pkt| {
+                    wire::parse_source(pkt, MAX_SYMBOL_SIZE).is_some_and(|(id, _)| id == 1)
+                        || wire::classify(pkt) == wire::FrameKind::Repair
+                }),
+                saw_nack: Arc::new(AtomicBool::new(false)),
+            }),
+        ))),
+        info: Some(TunnelInfo {
+            tunnel_type: "udp".to_owned(),
+            ..Default::default()
+        }),
+    });
+    let (leg_tx_io, _) = active_io(leg_tx_tun);
+    let (mut leg_rx_io, _) = active_io(leg_rx_tun);
+    let mut leg_in = leg_rx_io.get_stream();
+    let leg_out = leg_tx_io.get_sink();
+    leg_out.send(source(0, 64)).await.unwrap();
+    leg_out.send(source(1, 64)).await.unwrap();
+    leg_out.send(source(2, 64)).await.unwrap();
+    assert_eq!(next(&mut leg_in).await.payload()[0], 0);
+    assert_eq!(next(&mut leg_in).await.payload()[0], 2);
+    tokio::time::advance(Duration::from_millis(300)).await;
+    assert!(!leg_saw_nack.load(Ordering::Relaxed));
+    tx_drain.abort();
 }
 
 #[test]
@@ -673,30 +867,43 @@ fn self_congestion_guard_distinguishes_bottleneck_bloat_from_exogenous_loss() {
         },
         None,
     );
-    fec.set_remote_features(&[FEATURE.to_owned(), super::FEEDBACK_FEATURE.to_owned()]);
+    fec.set_remote_features(&[
+        FEATURE.to_owned(),
+        super::FEEDBACK_FEATURE.to_owned(),
+        super::HARQ_FEATURE.to_owned(),
+    ]);
     let t0 = Instant::now();
 
+    // 1. Exogenous backbone evening peak (baseline 115ms -> 220ms = 1.9x, residual drops to 0):
+    // must NOT trip congestion guard.
     fec.set_tx_pps(500);
     fec.update_rtt_estimate(200_000, 30_000, 115_000, 220_000);
     fec.apply_remote_feedback(40, 0, t0);
     assert!(!fec.congestion_guarded());
     assert_eq!(fec.loss_rate_pct(), 40);
 
+    // 2. Narrow-band access bottleneck (baseline 30ms -> 250ms = 8.3x, bulk TX):
+    // must trip guard and suppress headroom amplification.
     fec.update_rtt_estimate(220_000, 40_000, 30_000, 250_000);
     fec.apply_remote_feedback(25, 8, t0 + Duration::from_secs(1));
     assert!(fec.congestion_guarded());
     assert_eq!(fec.loss_rate_pct(), 25);
 
+    // 3. Drop to interactive rate (<100 pps): guard clears immediately so SSH/Ping keep protection.
     fec.set_tx_pps(30);
     fec.apply_remote_feedback(25, 5, t0 + Duration::from_secs(2));
     assert!(!fec.congestion_guarded());
     assert!(fec.loss_rate_pct() > 25);
 
+    // 4. Bulk rate resumes and queue drains (30ms -> 45ms): guard stays clear.
     fec.set_tx_pps(400);
     fec.update_rtt_estimate(45_000, 5_000, 30_000, 45_000);
     fec.apply_remote_feedback(20, 0, t0 + Duration::from_secs(3));
     assert!(!fec.congestion_guarded());
 
+    // 5. Shallow-buffer policer collapse (RTT rises only +25ms, no deep bloat,
+    // but boosting FEC makes wire loss climb twice in a row with persistent residual):
+    // must engage congestion guard on the 2nd consecutive backfire, then clear once loss settles.
     fec.update_rtt_estimate(135_000, 10_000, 110_000, 135_000);
     fec.apply_remote_feedback(10, 4, t0 + Duration::from_secs(4));
     assert!(!fec.congestion_guarded());

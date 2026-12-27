@@ -1,8 +1,9 @@
 use bytes::BytesMut;
 
 use crate::packet::{
-    FEC_KIND_MASK as KIND_MASK, FEC_REPAIR_KIND as REPAIR, FEC_SOURCE_KIND as SOURCE,
-    PEER_MANAGER_HEADER_SIZE, PacketType, UDP_TUNNEL_HEADER_SIZE, ZCPacket, ZCPacketType,
+    FEC_KIND_MASK as KIND_MASK, FEC_NACK_KIND as NACK, FEC_REPAIR_KIND as REPAIR,
+    FEC_SOURCE_KIND as SOURCE, PEER_MANAGER_HEADER_SIZE, PacketType, UDP_TUNNEL_HEADER_SIZE,
+    ZCPacket, ZCPacketType,
 };
 
 use super::codec::WINDOW;
@@ -10,6 +11,7 @@ use super::codec::WINDOW;
 const KIND_OFFSET: usize = 8;
 pub(super) const SOURCE_HEADER_SIZE: usize = 9;
 pub(super) const REPAIR_HEADER_SIZE: usize = 14;
+pub(super) const NACK_FRAME_SIZE: usize = 18;
 // Keep native TUN reservation tied to the largest expansion of a peer packet.
 const _: () = assert!(REPAIR_HEADER_SIZE + 2 == crate::packet::FEC_MAX_OVERHEAD);
 
@@ -18,6 +20,7 @@ pub(super) enum FrameKind {
     Plain,
     Source,
     Repair,
+    Nack,
     Invalid,
 }
 
@@ -39,6 +42,7 @@ pub(super) fn classify(packet: &ZCPacket) -> FrameKind {
         0 => FrameKind::Plain,
         SOURCE if kind == SOURCE => FrameKind::Source,
         REPAIR => FrameKind::Repair,
+        NACK if kind == NACK => FrameKind::Nack,
         _ => FrameKind::Invalid,
     }
 }
@@ -66,13 +70,40 @@ fn wrap(data: &[u8]) -> ZCPacket {
     ZCPacket::new_from_buf(bytes, ZCPacketType::UDP)
 }
 
-pub(super) fn wrap_source(id: u64, source: &ZCPacket) -> ZCPacket {
-    let peer = source.tunnel_payload();
+pub(super) fn wrap_source_bytes(id: u64, peer: &[u8]) -> ZCPacket {
     let mut data = Vec::with_capacity(SOURCE_HEADER_SIZE + peer.len());
     data.extend_from_slice(&id.to_le_bytes());
     data.push(SOURCE);
     data.extend_from_slice(peer);
     wrap(&data)
+}
+
+pub(super) fn wrap_source(id: u64, source: &ZCPacket) -> ZCPacket {
+    wrap_source_bytes(id, source.tunnel_payload())
+}
+
+pub(super) fn wrap_nack(base_id: u64, bitmap: u64) -> ZCPacket {
+    let mut data = [0u8; NACK_FRAME_SIZE];
+    data[..8].copy_from_slice(&base_id.to_le_bytes());
+    data[KIND_OFFSET] = NACK;
+    data[10..NACK_FRAME_SIZE].copy_from_slice(&bitmap.to_le_bytes());
+    wrap(&data)
+}
+
+pub(super) fn parse_nack(packet: &ZCPacket) -> Option<(u64, u64)> {
+    if classify(packet) != FrameKind::Nack {
+        return None;
+    }
+    let data = packet.tunnel_payload();
+    if data.len() != NACK_FRAME_SIZE || data[9] != 0 {
+        return None;
+    }
+    let base_id = u64::from_le_bytes(data[..8].try_into().ok()?);
+    let bitmap = u64::from_le_bytes(data[10..NACK_FRAME_SIZE].try_into().ok()?);
+    if base_id == u64::MAX || bitmap == 0 {
+        return None;
+    }
+    Some((base_id, bitmap))
 }
 
 pub(super) fn wrap_repair(first: u64, count: usize, repair: u32, symbol: &[u8]) -> ZCPacket {
@@ -302,5 +333,27 @@ mod tests {
             assert!(parse_source(&wrap_source(0, &control), 1400).is_none());
             assert!(restore_peer(control.tunnel_payload()).is_none());
         }
+    }
+
+    #[test]
+    fn nack_roundtrip_and_validation() {
+        let frame = wrap_nack(42, 0b1010_0001);
+        assert_eq!(classify(&frame), FrameKind::Nack);
+        assert!(!frame.is_lossy());
+        assert_eq!(parse_nack(&frame), Some((42, 0b1010_0001)));
+        assert!(parse_source(&frame, 1400).is_none());
+        assert!(parse_repair(&frame, 1400).is_none());
+
+        assert!(parse_nack(&wrap_nack(42, 0)).is_none());
+        assert!(parse_nack(&wrap_nack(u64::MAX, 1)).is_none());
+        let mut bad_reserved = frame.tunnel_payload().to_vec();
+        bad_reserved[9] = 1;
+        assert!(parse_nack(&wrap(&bad_reserved)).is_none());
+        let mut short = frame.tunnel_payload().to_vec();
+        short.pop();
+        assert!(parse_nack(&wrap(&short)).is_none());
+        let mut bad_kind = frame.tunnel_payload().to_vec();
+        bad_kind[KIND_OFFSET] = NACK | 1;
+        assert_eq!(classify(&wrap(&bad_kind)), FrameKind::Invalid);
     }
 }

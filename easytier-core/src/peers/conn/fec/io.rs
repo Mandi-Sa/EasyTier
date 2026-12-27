@@ -99,7 +99,7 @@ async fn write_one(
     loop {
         tokio::select! {
             result = &mut send => return result?,
-            _ = deadline(fec.deadline().into_iter().chain(tx.expiry_deadline()).min()) => {
+            _ = deadline(fec.expiry_deadline().into_iter().chain(tx.expiry_deadline()).min()) => {
                 let now = Instant::now();
                 fec.expire(now);
                 tx.expire(now);
@@ -163,19 +163,43 @@ async fn writer<F: TunnelFilter + 'static>(
             let now = Instant::now();
             fec.expire(now);
             tx.expire(now);
+            let harq = fec.harq_enabled();
             tx.set_loss_rate_pct(fec.loss_rate_pct());
+            tx.set_harq_enabled(harq);
             fec.set_tx_pps(tx.recent_tx_pps());
+            tx.set_harq_timings(fec.harq_timings());
             tx.set_congestion_guarded(fec.congestion_guarded());
-            if phase == Phase::Active && tx.repairs_due(now) {
-                for repair in tx.take_repairs(now) {
-                    let bytes = repair.tunnel_payload().len() as u64;
-                    write_one(&mut sink, repair, &fec, &mut tx).await?;
-                    let mut state = fec.state.lock();
-                    state.stats.tx_repairs += 1;
-                    state.stats.tx_repair_bytes += bytes;
-                    if let Some(metrics) = &state.metrics {
-                        metrics.tx_repairs.inc();
-                        metrics.tx_repair_bytes.add(bytes);
+            if phase == Phase::Active {
+                if harq {
+                    for (base_id, bitmap) in fec.take_incoming_nacks() {
+                        tx.on_nack(base_id, bitmap, now);
+                    }
+                    for nack in fec.take_due_nacks(now) {
+                        write_one(&mut sink, nack, &fec, &mut tx).await?;
+                    }
+                    for retx in tx.take_retransmits(now) {
+                        let bytes = retx.tunnel_payload().len() as u64;
+                        write_one(&mut sink, retx, &fec, &mut tx).await?;
+                        let mut state = fec.state.lock();
+                        state.stats.tx_repairs += 1;
+                        state.stats.tx_repair_bytes += bytes;
+                        if let Some(metrics) = &state.metrics {
+                            metrics.tx_repairs.inc();
+                            metrics.tx_repair_bytes.add(bytes);
+                        }
+                    }
+                }
+                if tx.repairs_due(now) {
+                    for repair in tx.take_repairs(now) {
+                        let bytes = repair.tunnel_payload().len() as u64;
+                        write_one(&mut sink, repair, &fec, &mut tx).await?;
+                        let mut state = fec.state.lock();
+                        state.stats.tx_repairs += 1;
+                        state.stats.tx_repair_bytes += bytes;
+                        if let Some(metrics) = &state.metrics {
+                            metrics.tx_repairs.inc();
+                            metrics.tx_repair_bytes.add(bytes);
+                        }
                     }
                 }
             }
