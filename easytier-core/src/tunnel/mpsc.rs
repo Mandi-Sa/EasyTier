@@ -1,16 +1,18 @@
 use std::{
+    collections::VecDeque,
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicU32, AtomicUsize, Ordering},
     },
     time::Duration,
 };
 
 use futures::SinkExt;
+use parking_lot::Mutex;
 use tokio::{
     sync::{
-        OwnedSemaphorePermit, Semaphore,
+        Notify, OwnedSemaphorePermit, Semaphore,
         mpsc::{Receiver, Sender, channel, error::TrySendError},
     },
     task::JoinHandle,
@@ -75,9 +77,311 @@ fn can_expire(packet: &ZCPacket) -> bool {
     traffic_kind(header.packet_type) == TrafficKind::Data
 }
 
+const CONTROL_BUCKET: usize = 0;
+const UNHASHED_DATA_BUCKET: usize = 1;
+const FLOW_HASH_BUCKETS: usize = 128;
+const TOTAL_FAIR_BUCKETS: usize = UNHASHED_DATA_BUCKET + 1 + FLOW_HASH_BUCKETS;
+/// RFC 8290 FQ-CoDel default DRR quantum (1 Ethernet MTU).
+const DRR_QUANTUM_BYTES: i32 = 1514;
+const MIN_PACKET_CHARGE_BYTES: usize = 64;
+
+fn flow_bucket_for(packet: &ZCPacket) -> usize {
+    if !can_expire(packet) {
+        return CONTROL_BUCKET;
+    }
+    match packet.flow_hash {
+        Some(hash) => {
+            UNHASHED_DATA_BUCKET + 1 + (hash.as_u64() as usize % FLOW_HASH_BUCKETS)
+        }
+        None => UNHASHED_DATA_BUCKET,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FlowList {
+    Inactive,
+    New,
+    Old,
+}
+
+struct FlowBucket {
+    queue: VecDeque<QueuedPacket>,
+    deficit: i32,
+    list: FlowList,
+}
+
+impl FlowBucket {
+    fn new() -> Self {
+        Self {
+            queue: VecDeque::new(),
+            deficit: 0,
+            list: FlowList::Inactive,
+        }
+    }
+}
+
+struct FairQueueInner {
+    buckets: Vec<FlowBucket>,
+    new_flows: VecDeque<u16>,
+    old_flows: VecDeque<u16>,
+    len: usize,
+    closed: bool,
+    senders_closed: bool,
+}
+
+impl FairQueueInner {
+    fn new() -> Self {
+        let mut buckets = Vec::with_capacity(TOTAL_FAIR_BUCKETS);
+        for _ in 0..TOTAL_FAIR_BUCKETS {
+            buckets.push(FlowBucket::new());
+        }
+        Self {
+            buckets,
+            new_flows: VecDeque::new(),
+            old_flows: VecDeque::new(),
+            len: 0,
+            closed: false,
+            senders_closed: false,
+        }
+    }
+
+    fn pop_from_list(&mut self, from_new: bool) -> Option<QueuedPacket> {
+        loop {
+            let bucket_id = if from_new {
+                self.new_flows.pop_front()
+            } else {
+                self.old_flows.pop_front()
+            }?;
+            let idx = bucket_id as usize;
+            let bucket = &mut self.buckets[idx];
+            if bucket.queue.is_empty() {
+                if from_new {
+                    // RFC 8290 §4.1: move drained new flow to old_flows so a
+                    // bursty flow cannot repeatedly reclaim new-flow priority.
+                    bucket.list = FlowList::Old;
+                    self.old_flows.push_back(bucket_id);
+                } else {
+                    bucket.list = FlowList::Inactive;
+                    bucket.deficit = 0;
+                }
+                continue;
+            }
+            if bucket.deficit <= 0 {
+                bucket.deficit += DRR_QUANTUM_BYTES;
+                bucket.list = FlowList::Old;
+                self.old_flows.push_back(bucket_id);
+                continue;
+            }
+            let item = bucket.queue.pop_front().unwrap();
+            self.len -= 1;
+            let charge = item.packet.buf_len().max(MIN_PACKET_CHARGE_BYTES) as i32;
+            bucket.deficit -= charge;
+            if bucket.queue.is_empty() {
+                if from_new {
+                    bucket.list = FlowList::Old;
+                    self.old_flows.push_back(bucket_id);
+                } else {
+                    bucket.list = FlowList::Inactive;
+                    bucket.deficit = 0;
+                }
+            } else if bucket.deficit > 0 {
+                if from_new {
+                    self.new_flows.push_front(bucket_id);
+                } else {
+                    self.old_flows.push_front(bucket_id);
+                }
+            } else {
+                bucket.deficit += DRR_QUANTUM_BYTES;
+                bucket.list = FlowList::Old;
+                self.old_flows.push_back(bucket_id);
+            }
+            return Some(item);
+        }
+    }
+
+    fn pop(&mut self) -> Option<QueuedPacket> {
+        self.pop_from_list(true).or_else(|| self.pop_from_list(false))
+    }
+}
+
+struct FairQueue {
+    inner: Mutex<FairQueueInner>,
+    len: AtomicUsize,
+    notify: Notify,
+}
+
+impl FairQueue {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(FairQueueInner::new()),
+            len: AtomicUsize::new(0),
+            notify: Notify::new(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.len.load(Ordering::Relaxed)
+    }
+
+    fn is_closed(&self) -> bool {
+        self.inner.lock().closed
+    }
+
+    fn try_push(&self, item: QueuedPacket) -> Result<(), TrySendError<QueuedPacket>> {
+        let bucket_idx = flow_bucket_for(&item.packet);
+        let mut inner = self.inner.lock();
+        if inner.closed {
+            return Err(TrySendError::Closed(item));
+        }
+        let became_active = {
+            let bucket = &mut inner.buckets[bucket_idx];
+            bucket.queue.push_back(item);
+            if bucket.list == FlowList::Inactive {
+                bucket.list = FlowList::New;
+                bucket.deficit = DRR_QUANTUM_BYTES;
+                true
+            } else {
+                false
+            }
+        };
+        if became_active {
+            inner.new_flows.push_back(bucket_idx as u16);
+        }
+        inner.len += 1;
+        self.len.store(inner.len, Ordering::Relaxed);
+        drop(inner);
+        self.notify.notify_one();
+        Ok(())
+    }
+
+    /// RFC 8290 §4.2 drop-from-longest-flow: when the connection send budget is
+    /// exhausted, evict the head droppable data packet from the longest other
+    /// flow bucket and reuse its semaphore permit so a single bulk elephant
+    /// flow cannot tail-drop sparse interactive flows or control traffic.
+    fn evict_longest_for(&self, incoming: &ZCPacket) -> Option<OwnedSemaphorePermit> {
+        let target_idx = flow_bucket_for(incoming);
+        let evicted = {
+            let mut inner = self.inner.lock();
+            if inner.closed {
+                return None;
+            }
+            let target_len = inner.buckets[target_idx].queue.len();
+            let mut fat_idx = None;
+            let mut fat_len = target_len + 1;
+            for (idx, bucket) in inner.buckets.iter().enumerate() {
+                if idx == target_idx || idx == CONTROL_BUCKET {
+                    continue;
+                }
+                if bucket.queue.len() > fat_len {
+                    fat_len = bucket.queue.len();
+                    fat_idx = Some(idx);
+                }
+            }
+            let fat_idx = fat_idx?;
+            let bucket = &mut inner.buckets[fat_idx];
+            let pos = bucket.queue.iter().position(|item| can_expire(&item.packet))?;
+            let evicted = bucket.queue.remove(pos)?;
+            inner.len -= 1;
+            self.len.store(inner.len, Ordering::Relaxed);
+            evicted
+        };
+        tracing::trace!(target_idx, "evicted head packet from longest flow bucket");
+        evicted._slot
+    }
+
+    fn try_pop(&self) -> Option<QueuedPacket> {
+        let mut inner = self.inner.lock();
+        let item = inner.pop()?;
+        self.len.store(inner.len, Ordering::Relaxed);
+        Some(item)
+    }
+
+    async fn recv(&self) -> Option<QueuedPacket> {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(item) = self.try_pop() {
+                return Some(item);
+            }
+            {
+                let inner = self.inner.lock();
+                if inner.len == 0 && (inner.closed || inner.senders_closed) {
+                    return None;
+                }
+            }
+            notified.await;
+        }
+    }
+
+    fn close_receiver(&self) {
+        let drained: Vec<QueuedPacket> = {
+            let mut inner = self.inner.lock();
+            inner.closed = true;
+            let mut out = Vec::with_capacity(inner.len);
+            for bucket in &mut inner.buckets {
+                out.extend(bucket.queue.drain(..));
+                bucket.list = FlowList::Inactive;
+                bucket.deficit = 0;
+            }
+            inner.new_flows.clear();
+            inner.old_flows.clear();
+            inner.len = 0;
+            self.len.store(0, Ordering::Relaxed);
+            out
+        };
+        self.notify.notify_waiters();
+        drop(drained);
+    }
+
+    fn close_senders(&self) {
+        self.inner.lock().senders_closed = true;
+        self.notify.notify_waiters();
+    }
+}
+
+struct FairSenderGuard(Arc<FairQueue>);
+
+impl Drop for FairSenderGuard {
+    fn drop(&mut self) {
+        self.0.close_senders();
+    }
+}
+
+enum OutboundQueue<'a> {
+    Mpsc(&'a Sender<QueuedPacket>),
+    Fair(&'a FairQueue),
+}
+
+impl OutboundQueue<'_> {
+    fn try_send(&self, item: QueuedPacket) -> Result<(), TrySendError<QueuedPacket>> {
+        match self {
+            OutboundQueue::Mpsc(sender) => sender.try_send(item),
+            OutboundQueue::Fair(fair) => fair.try_push(item),
+        }
+    }
+
+    async fn send(&self, item: QueuedPacket) -> Result<(), TunnelError> {
+        match self {
+            OutboundQueue::Mpsc(sender) => match sender.try_send(item) {
+                Ok(()) => Ok(()),
+                Err(TrySendError::Full(item)) => {
+                    sender.send(item).await.map_err(|_| TunnelError::Shutdown)
+                }
+                Err(TrySendError::Closed(_)) => Err(TunnelError::Shutdown),
+            },
+            OutboundQueue::Fair(fair) => fair.try_push(item).map_err(|e| match e {
+                TrySendError::Full(_) => TunnelError::BufferFull,
+                TrySendError::Closed(_) => TunnelError::Shutdown,
+            }),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct MpscTunnelSender {
     sender: Sender<QueuedPacket>,
+    fair_queue: Option<Arc<FairSenderGuard>>,
     heartbeat: Option<Sender<QueuedPacket>>,
     base_slots: Option<Arc<Semaphore>>,
     network_slots: Option<Arc<Semaphore>>,
@@ -95,15 +399,12 @@ impl MpscTunnelSender {
         }
     }
 
-    fn prepare(
-        &self,
-        packet: ZCPacket,
-    ) -> Result<(&Sender<QueuedPacket>, QueuedPacket), TunnelError> {
+    fn prepare(&self, packet: ZCPacket) -> Result<(OutboundQueue<'_>, QueuedPacket), TunnelError> {
         if let Some(heartbeat) = &self.heartbeat
             && is_heartbeat(&packet)
         {
             return Ok((
-                heartbeat,
+                OutboundQueue::Mpsc(heartbeat),
                 QueuedPacket {
                     packet,
                     _slot: None,
@@ -111,7 +412,11 @@ impl MpscTunnelSender {
                 },
             ));
         }
-        if self.sender.is_closed() {
+        if let Some(fair) = &self.fair_queue {
+            if fair.0.is_closed() {
+                return Err(TunnelError::Shutdown);
+            }
+        } else if self.sender.is_closed() {
             return Err(TunnelError::Shutdown);
         }
         let slot = if let Some(base_slots) = &self.base_slots {
@@ -127,14 +432,19 @@ impl MpscTunnelSender {
                             .try_acquire_owned()
                             .ok()
                     })
+                    .or_else(|| self.fair_queue.as_ref()?.0.evict_longest_for(&packet))
                     .ok_or(TunnelError::BufferFull)?,
             )
         } else {
             None
         };
         let enqueued_at = (slot.is_some() && can_expire(&packet)).then(queue_now);
+        let queue = match &self.fair_queue {
+            Some(fair) => OutboundQueue::Fair(&fair.0),
+            None => OutboundQueue::Mpsc(&self.sender),
+        };
         Ok((
-            &self.sender,
+            queue,
             QueuedPacket {
                 packet,
                 _slot: slot,
@@ -144,19 +454,13 @@ impl MpscTunnelSender {
     }
 
     pub async fn send(&self, item: ZCPacket) -> Result<(), TunnelError> {
-        let (sender, item) = self.prepare(item)?;
-        match sender.try_send(item) {
-            Ok(()) => Ok(()),
-            Err(TrySendError::Full(item)) => {
-                sender.send(item).await.map_err(|_| TunnelError::Shutdown)
-            }
-            Err(TrySendError::Closed(_)) => Err(TunnelError::Shutdown),
-        }
+        let (queue, item) = self.prepare(item)?;
+        queue.send(item).await
     }
 
     pub fn try_send(&self, item: ZCPacket) -> Result<(), TunnelError> {
-        let (sender, item) = self.prepare(item)?;
-        sender.try_send(item).map_err(|e| match e {
+        let (queue, item) = self.prepare(item)?;
+        queue.try_send(item).map_err(|e| match e {
             TrySendError::Full(_) => TunnelError::BufferFull,
             TrySendError::Closed(_) => TunnelError::Shutdown,
         })
@@ -166,7 +470,10 @@ impl MpscTunnelSender {
         // Start the handoff while half the base allowance remains. A
         // producer doing additional asynchronous route lookups can exhaust
         // its cooperative budget before it reaches the full allowance.
-        let queued = self.sender.max_capacity() - self.sender.capacity();
+        let queued = match &self.fair_queue {
+            Some(fair) => fair.0.len(),
+            None => self.sender.max_capacity() - self.sender.capacity(),
+        };
         queued == ORDINARY_QUEUE_CAPACITY / 2 || queued == ORDINARY_QUEUE_CAPACITY
     }
 }
@@ -175,6 +482,7 @@ impl MpscTunnelSender {
 /// per RPC. Ordinary fragments stay FIFO, including pre-encrypted relay traffic.
 pub(crate) struct MpscTunnelReceiver {
     receiver: Receiver<QueuedPacket>,
+    fair_queue: Option<Arc<FairQueue>>,
     heartbeat: Option<Receiver<QueuedPacket>>,
     max_queue_delay_us: Option<Arc<AtomicU32>>,
     pending: std::vec::IntoIter<ZCPacket>,
@@ -182,11 +490,8 @@ pub(crate) struct MpscTunnelReceiver {
 
 impl MpscTunnelReceiver {
     pub(crate) fn channel(connection: bool) -> (MpscTunnelSender, Self) {
-        let (sender, receiver) = channel(if connection {
-            ORDINARY_QUEUE_CAPACITY + NETWORK_QUEUE_SLOTS
-        } else {
-            ORDINARY_QUEUE_CAPACITY
-        });
+        let (sender, receiver) = channel(if connection { 1 } else { ORDINARY_QUEUE_CAPACITY });
+        let fair_queue = connection.then(|| Arc::new(FairQueue::new()));
         let (heartbeat_tx, heartbeat_rx) = if connection {
             let (tx, rx) = channel(8);
             (Some(tx), Some(rx))
@@ -197,6 +502,9 @@ impl MpscTunnelReceiver {
         (
             MpscTunnelSender {
                 sender,
+                fair_queue: fair_queue
+                    .as_ref()
+                    .map(|q| Arc::new(FairSenderGuard(q.clone()))),
                 heartbeat: heartbeat_tx,
                 base_slots: connection.then(|| Arc::new(Semaphore::new(ORDINARY_QUEUE_CAPACITY))),
                 network_slots: None,
@@ -204,6 +512,7 @@ impl MpscTunnelReceiver {
             },
             Self {
                 receiver,
+                fair_queue,
                 heartbeat: heartbeat_rx,
                 max_queue_delay_us,
                 pending: Vec::new().into_iter(),
@@ -243,7 +552,10 @@ impl MpscTunnelReceiver {
                 }
                 return Some(packet);
             }
-            let queued = self.receiver.try_recv().ok()?;
+            let queued = match &self.fair_queue {
+                Some(fair) => fair.try_pop()?,
+                None => self.receiver.try_recv().ok()?,
+            };
             if let Some(packet) = self.dequeue(queued) {
                 return Some(packet);
             }
@@ -255,14 +567,23 @@ impl MpscTunnelReceiver {
             if let Some(packet) = self.try_recv() {
                 return Some(packet);
             }
-            let queued = if let Some(heartbeat) = &mut self.heartbeat {
-                tokio::select! {
-                    biased;
-                    packet = heartbeat.recv() => packet,
-                    packet = self.receiver.recv() => packet,
+            let queued = match (&mut self.heartbeat, &self.fair_queue) {
+                (Some(heartbeat), Some(fair)) => {
+                    tokio::select! {
+                        biased;
+                        packet = heartbeat.recv() => packet,
+                        packet = fair.recv() => packet,
+                    }
                 }
-            } else {
-                self.receiver.recv().await
+                (Some(heartbeat), None) => {
+                    tokio::select! {
+                        biased;
+                        packet = heartbeat.recv() => packet,
+                        packet = self.receiver.recv() => packet,
+                    }
+                }
+                (None, Some(fair)) => fair.recv().await,
+                (None, None) => self.receiver.recv().await,
             }?;
             if let Some(packet) = self.dequeue(queued) {
                 return Some(packet);
@@ -272,9 +593,18 @@ impl MpscTunnelReceiver {
 
     pub(crate) fn close(&mut self) {
         self.receiver.close();
+        if let Some(fair) = &self.fair_queue {
+            fair.close_receiver();
+        }
         if let Some(heartbeat) = &mut self.heartbeat {
             heartbeat.close();
         }
+    }
+}
+
+impl Drop for MpscTunnelReceiver {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 
@@ -427,6 +757,7 @@ mod tests {
         let (tx, mut rx) = channel(1);
         let sender = MpscTunnelSender {
             sender: tx,
+            fair_queue: None,
             heartbeat: None,
             base_slots: None,
             network_slots: None,
@@ -717,5 +1048,149 @@ mod tests {
             sender.try_send(pong),
             Err(TunnelError::BufferFull)
         ));
+    }
+
+    #[tokio::test]
+    async fn fair_queue_isolates_sparse_flows_and_evicts_longest_bulk_flow() {
+        use crate::packet::flow::{FlowHash, FlowKey};
+
+        let make_data = |flow: Option<FlowHash>, payload: &[u8]| {
+            let mut packet = ZCPacket::new_with_payload(payload);
+            packet.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+            packet.flow_hash = flow;
+            packet
+        };
+        let flow = |port: u16| {
+            FlowHash::from(FlowKey {
+                src: format!("10.0.0.1:{port}").parse().unwrap(),
+                dst: "10.0.0.2:443".parse().unwrap(),
+                protocol: 6,
+            })
+        };
+
+        let elephant = flow(65201);
+        let elephant_bucket = flow_bucket_for(&make_data(Some(elephant), b"x"));
+        let ssh = (1u16..)
+            .map(flow)
+            .find(|f| flow_bucket_for(&make_data(Some(*f), b"x")) != elephant_bucket)
+            .unwrap();
+        let ssh_bucket = flow_bucket_for(&make_data(Some(ssh), b"x"));
+        let dns = (1u16..)
+            .map(flow)
+            .find(|f| {
+                let b = flow_bucket_for(&make_data(Some(*f), b"x"));
+                b != elephant_bucket && b != ssh_bucket
+            })
+            .unwrap();
+
+        let network_slots = Arc::new(Semaphore::new(4));
+        let (mut sender, mut receiver) = MpscTunnelReceiver::channel(true);
+        sender.set_network_slots(network_slots.clone());
+
+        // Saturate the entire connection send budget (32 base + 4 shared) with one bulk flow.
+        let total = (ORDINARY_QUEUE_CAPACITY + 4) as u32;
+        for seq in 0..total {
+            let mut payload = vec![0u8; 1200];
+            payload[..4].copy_from_slice(&seq.to_le_bytes());
+            sender
+                .try_send(make_data(Some(elephant), &payload))
+                .unwrap();
+        }
+        assert_eq!(network_slots.available_permits(), 0);
+
+        // Another packet from the same saturated elephant flow is rejected honestly.
+        assert!(matches!(
+            sender.try_send(make_data(Some(elephant), b"overflow")),
+            Err(TunnelError::BufferFull)
+        ));
+
+        // Dequeue 2 elephant packets so the elephant moves into old_flows (past 1 MTU quantum).
+        let first = receiver.recv().await.unwrap();
+        assert_eq!(u32::from_le_bytes(first.payload()[..4].try_into().unwrap()), 0);
+        let second = receiver.recv().await.unwrap();
+        assert_eq!(u32::from_le_bytes(second.payload()[..4].try_into().unwrap()), 1);
+
+        // Refill the elephant back to full capacity (0 permits left).
+        for seq in total..total + 2 {
+            let mut payload = vec![0u8; 1200];
+            payload[..4].copy_from_slice(&seq.to_le_bytes());
+            sender
+                .try_send(make_data(Some(elephant), &payload))
+                .unwrap();
+        }
+        assert_eq!(network_slots.available_permits(), 0);
+
+        // Sparse flows (SSH, DNS, unhashed ICMP/data, and control RPC) must NOT be dropped:
+        // each evicts a head packet from the elephant bucket, preserves permit count, and
+        // dequeues immediately ahead of the elephant backlog.
+        sender.try_send(make_data(Some(ssh), b"ssh-syn")).unwrap();
+        sender.try_send(make_data(Some(dns), b"dns-q")).unwrap();
+        sender.try_send(make_data(None, b"unhashed-data")).unwrap();
+        sender.try_send(rpc_fragment(b"rpc-ctrl")).unwrap();
+        assert_eq!(network_slots.available_permits(), 0);
+
+        assert_eq!(receiver.recv().await.unwrap().payload(), b"ssh-syn");
+        assert_eq!(receiver.recv().await.unwrap().payload(), b"dns-q");
+        assert_eq!(receiver.recv().await.unwrap().payload(), b"unhashed-data");
+        assert_eq!(receiver.recv().await.unwrap().payload(), b"rpc-ctrl");
+
+        // Remaining elephant packets stay strictly in-order (4 head packets evicted: 2..6).
+        let mut prev = 5u32;
+        let mut remaining = 0usize;
+        while let Some(pkt) = receiver.try_recv() {
+            let seq = u32::from_le_bytes(pkt.payload()[..4].try_into().unwrap());
+            assert_eq!(seq, prev + 1);
+            prev = seq;
+            remaining += 1;
+        }
+        assert_eq!(remaining, total as usize - 4);
+        assert_eq!(network_slots.available_permits(), 4);
+    }
+
+    #[tokio::test]
+    async fn fair_queue_drr_shares_bandwidth_fairly_between_bulk_flows() {
+        use crate::packet::flow::{FlowHash, FlowKey};
+
+        let make_data = |flow: FlowHash, payload: &[u8]| {
+            let mut packet = ZCPacket::new_with_payload(payload);
+            packet.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+            packet.flow_hash = Some(flow);
+            packet
+        };
+        let flow_a = FlowHash::from(FlowKey {
+            src: "10.0.0.1:10001".parse().unwrap(),
+            dst: "10.0.0.2:443".parse().unwrap(),
+            protocol: 6,
+        });
+        let bucket_a = flow_bucket_for(&make_data(flow_a, b"a"));
+        let flow_b = (10002u16..)
+            .map(|port| {
+                FlowHash::from(FlowKey {
+                    src: format!("10.0.0.1:{port}").parse().unwrap(),
+                    dst: "10.0.0.2:443".parse().unwrap(),
+                    protocol: 6,
+                })
+            })
+            .find(|f| flow_bucket_for(&make_data(*f, b"b")) != bucket_a)
+            .unwrap();
+
+        let (sender, mut receiver) = MpscTunnelReceiver::channel(true);
+        for _ in 0..10 {
+            sender.try_send(make_data(flow_a, &[b'A'; 1200])).unwrap();
+            sender.try_send(make_data(flow_b, &[b'B'; 1200])).unwrap();
+        }
+        // Over the first 10 dequeued packets, both bulk flows should be interleaved fairly.
+        let mut count_a = 0usize;
+        let mut count_b = 0usize;
+        for _ in 0..10 {
+            let pkt = receiver.recv().await.unwrap();
+            match pkt.payload()[0] {
+                b'A' => count_a += 1,
+                b'B' => count_b += 1,
+                other => panic!("unexpected byte {other}"),
+            }
+        }
+        assert!((4..=6).contains(&count_a), "count_a={count_a} count_b={count_b}");
+        assert!((4..=6).contains(&count_b), "count_a={count_a} count_b={count_b}");
     }
 }
