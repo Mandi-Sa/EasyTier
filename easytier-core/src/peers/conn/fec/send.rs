@@ -9,7 +9,21 @@ use super::{codec, wire};
 
 const BATCH_SIZE: usize = 10;
 const BATCH_DELAY: Duration = Duration::from_millis(20);
-const SOURCE_LIFETIME: Duration = Duration::from_millis(100);
+const SPARSE_TAIL_MAX_SOURCES: usize = 2;
+const SPARSE_TAIL_STEP: Duration = Duration::from_millis(15);
+const SOURCE_LIFETIME: Duration = Duration::from_millis(160);
+
+/// Target repair percentage relative to source packets (`20` = 20% = 2 repairs per 10 sources).
+/// At low loss (`<= 5%`), stays at the upstream 20% baseline. Above 5%, scales above
+/// the theoretical erasure limit `p / (1 - p)` with finite-window headroom, capped at 200%.
+pub(super) fn adaptive_repair_pct(loss_pct: u32) -> usize {
+    if loss_pct <= 5 {
+        return 20;
+    }
+    let p = (loss_pct as usize).min(65);
+    let raw = (p * 150).div_ceil(100 - p) + 20;
+    (raw.div_ceil(10) * 10).min(200)
+}
 
 struct Source {
     id: u64,
@@ -26,6 +40,8 @@ pub(super) struct Tx {
     batch_sources: usize,
     batch_repairs: usize,
     batch_started: Option<Instant>,
+    next_tail_repair: Option<Instant>,
+    loss_rate_pct: u32,
 }
 
 impl Tx {
@@ -39,7 +55,74 @@ impl Tx {
             batch_sources: 0,
             batch_repairs: 0,
             batch_started: None,
+            next_tail_repair: None,
+            loss_rate_pct: 0,
         }
+    }
+
+    pub fn set_loss_rate_pct(&mut self, loss_rate_pct: u32) {
+        self.loss_rate_pct = loss_rate_pct.min(100);
+    }
+
+    fn is_sparse_paced(&self) -> bool {
+        self.batch_sources > 0
+            && self.batch_sources <= SPARSE_TAIL_MAX_SOURCES
+            && self.loss_rate_pct >= 15
+    }
+
+    fn tail_deadline(&self) -> Option<Instant> {
+        let start = self.batch_started?;
+        if self.is_sparse_paced() {
+            self.next_tail_repair.or(Some(start + SPARSE_TAIL_STEP))
+        } else {
+            Some(start + BATCH_DELAY)
+        }
+    }
+
+    fn reset_batch(&mut self) {
+        self.batch_sources = 0;
+        self.batch_repairs = 0;
+        self.batch_started = None;
+        self.next_tail_repair = None;
+    }
+
+    fn repair_targets(&self) -> (usize, usize) {
+        let n = self.batch_sources;
+        if n == 0 {
+            return (0, 0);
+        }
+        let pct = adaptive_repair_pct(self.loss_rate_pct);
+        let mut early = (n * pct) / 100;
+        let mut tail = (n * pct).div_ceil(100);
+        // Protect sparse interactive bursts under heavy loss without inflating
+        // bulk transfer overhead.
+        if n <= SPARSE_TAIL_MAX_SOURCES && self.loss_rate_pct >= 15 {
+            let floor = if self.loss_rate_pct >= 40 {
+                5
+            } else if self.loss_rate_pct >= 25 {
+                4
+            } else {
+                3
+            };
+            tail = tail.max(floor);
+            early = early.max(1);
+        } else if n < BATCH_SIZE && self.loss_rate_pct >= 15 {
+            let p = (self.loss_rate_pct.min(60) as f64) / 100.0;
+            let q = 1.0 - p;
+            let nf = n as f64;
+            let binom_tail = ((nf * p + 2.0 * (nf * p * q).sqrt()) / q).ceil() as usize;
+            tail = tail.max(binom_tail).min((n * 200).div_ceil(100));
+        } else if self.loss_rate_pct >= 35 {
+            tail = tail.max(3);
+        } else if self.loss_rate_pct >= 20 {
+            tail = tail.max(2);
+        }
+        // Keep at least one repair for the batch deadline on partial bursts so a
+        // short micro-burst cannot drop every copy at once.
+        if n < BATCH_SIZE && tail > 1 {
+            early = early.min(tail - 1);
+        }
+        (early, tail)
     }
 
     /// Preparing a source does not consume its ID or repair allowance. The
@@ -76,16 +159,35 @@ impl Tx {
             accepted_at: now,
         });
         self.next_source = id + 1;
+        // If a new packet arrives after paced tail repairs have already begun for an
+        // earlier sparse packet, start a fresh sparse batch so the newcomer gets full
+        // time-spread coverage (while self.sources keeps both in the sliding window).
+        if self.is_sparse_paced()
+            && self.batch_repairs > 0
+            && self
+                .batch_started
+                .is_some_and(|start| start + SPARSE_TAIL_STEP <= now)
+        {
+            self.reset_batch();
+        }
         self.batch_sources += 1;
-        self.batch_started.get_or_insert(now);
+        if self.batch_started.is_none() {
+            self.batch_started = Some(now);
+            self.next_tail_repair = Some(
+                now + if self.is_sparse_paced() {
+                    SPARSE_TAIL_STEP
+                } else {
+                    BATCH_DELAY
+                },
+            );
+        }
     }
 
     pub fn repairs_due(&self, now: Instant) -> bool {
+        let (early, _) = self.repair_targets();
         self.batch_sources == BATCH_SIZE
-            || self.batch_sources / 5 > self.batch_repairs
-            || self
-                .batch_started
-                .is_some_and(|start| start + BATCH_DELAY <= now)
+            || early > self.batch_repairs
+            || self.tail_deadline().is_some_and(|at| at <= now)
     }
 
     pub fn take_repairs(&mut self, now: Instant) -> Vec<ZCPacket> {
@@ -93,23 +195,39 @@ impl Tx {
         if !self.repairs_due(now) {
             return Vec::new();
         }
-        let finished = self.batch_sources == BATCH_SIZE
-            || self
-                .batch_started
-                .is_some_and(|start| start + BATCH_DELAY <= now);
-        let total = if finished {
-            // Preserve prompt tail protection without waiting for more sources.
-            self.batch_sources.div_ceil(5)
+        let (early, tail) = self.repair_targets();
+        let full_batch = self.batch_sources == BATCH_SIZE;
+        let tail_due = self.tail_deadline().is_some_and(|at| at <= now);
+        let (total, finished) = if full_batch {
+            (tail, true)
+        } else if tail_due {
+            if self.is_sparse_paced() {
+                if self.batch_repairs >= tail {
+                    (tail, true)
+                } else {
+                    // Pace one repair per SPARSE_TAIL_STEP so a 15-45ms router queue
+                    // micro-burst cannot drop all copies at once.
+                    let next_total = (self.batch_repairs + 1).min(tail);
+                    let done = next_total >= tail;
+                    if !done {
+                        self.next_tail_repair = Some(now + SPARSE_TAIL_STEP);
+                    }
+                    (next_total, done)
+                }
+            } else {
+                (tail, true)
+            }
         } else {
             // Spend each whole repair allowance as soon as it is available.
-            self.batch_sources / 5
+            (early, false)
         };
-        let count = total - self.batch_repairs;
-        self.batch_repairs = total;
+        let count = total.saturating_sub(self.batch_repairs);
+        self.batch_repairs = self.batch_repairs.max(total);
         if finished {
-            self.batch_sources = 0;
-            self.batch_repairs = 0;
-            self.batch_started = None;
+            self.reset_batch();
+        }
+        if count == 0 {
+            return Vec::new();
         }
         let Some(first) = self.sources.front().map(|source| source.id) else {
             return Vec::new();
@@ -117,9 +235,7 @@ impl Tx {
         let Some(next_repair) = self.next_repair.checked_add(count as u32) else {
             self.exhausted = true;
             self.sources.clear();
-            self.batch_sources = 0;
-            self.batch_repairs = 0;
-            self.batch_started = None;
+            self.reset_batch();
             return Vec::new();
         };
         let mut repairs = Vec::with_capacity(count);
@@ -140,8 +256,7 @@ impl Tx {
     }
 
     pub fn deadline(&self) -> Option<Instant> {
-        self.batch_started
-            .map(|start| start + BATCH_DELAY)
+        self.tail_deadline()
             .into_iter()
             .chain(
                 self.sources
@@ -368,5 +483,102 @@ mod tests {
         control.mut_peer_manager_header().unwrap().packet_type = PacketType::Ping as u8;
         assert!(tx.prepare(&control).is_none());
         assert_eq!(tx.prepare(&source(2)).unwrap().0, 0);
+    }
+
+    #[test]
+    fn adaptive_repair_pct_scales_with_loss_and_stays_bounded() {
+        assert_eq!(adaptive_repair_pct(0), 20);
+        assert_eq!(adaptive_repair_pct(5), 20);
+        assert_eq!(adaptive_repair_pct(20), 60);
+        assert_eq!(adaptive_repair_pct(30), 90);
+        assert_eq!(adaptive_repair_pct(40), 120);
+        assert_eq!(adaptive_repair_pct(45), 150);
+        assert_eq!(adaptive_repair_pct(65), 200);
+        assert_eq!(adaptive_repair_pct(100), 200);
+    }
+
+    #[test]
+    fn adaptive_tx_protects_sparse_and_heavy_loss_without_underflow() {
+        let mut tx = Tx::new(1400);
+        let now = Instant::now();
+        tx.set_loss_rate_pct(45);
+
+        accept(&mut tx, 1, now);
+        assert_eq!(tx.take_repairs(now).len(), 1);
+        for step in 1..=4 {
+            let at = now + SPARSE_TAIL_STEP * step;
+            assert_eq!(tx.take_repairs(at).len(), 1, "step {step}");
+        }
+        assert!(tx.take_repairs(now + SPARSE_TAIL_STEP * 5).is_empty());
+
+        let mut tx_mid = Tx::new(1400);
+        tx_mid.set_loss_rate_pct(25);
+        accept(&mut tx_mid, 1, now);
+        assert_eq!(tx_mid.take_repairs(now).len(), 1);
+        for step in 1..=3 {
+            assert_eq!(tx_mid.take_repairs(now + SPARSE_TAIL_STEP * step).len(), 1);
+        }
+        assert!(tx_mid.take_repairs(now + SPARSE_TAIL_STEP * 4).is_empty());
+
+        let t1 = now + Duration::from_millis(50);
+        for id in 0..4 {
+            accept(&mut tx, id, t1);
+            let _ = tx.take_repairs(t1);
+        }
+        tx.set_loss_rate_pct(0);
+        accept(&mut tx, 5, t1);
+        assert!(tx.take_repairs(t1).is_empty());
+        assert!(tx.take_repairs(t1 + BATCH_DELAY).is_empty());
+
+        let mut tx = Tx::new(1400);
+        let mut rx = codec::Decoder::new(1400);
+        tx.set_loss_rate_pct(45);
+        let t2 = Instant::now();
+        let mut delivered = std::collections::BTreeSet::new();
+        for id in 0..20usize {
+            let at = t2 + Duration::from_millis(id as u64);
+            let pkt = source(id as u8);
+            tx.accepted(id as u64, pkt.tunnel_payload(), at);
+            if id % 5 >= 2 {
+                rx.source(id as u64, pkt.tunnel_payload(), at);
+                delivered.insert(id as u64);
+            }
+            for (r_idx, repair) in tx.take_repairs(at).into_iter().enumerate() {
+                if (id + r_idx) % 5 >= 2 {
+                    let (first, count, sequence, symbol) = wire::parse_repair(&repair, 1400).unwrap();
+                    rx.repair(first, count, sequence, symbol, at);
+                }
+            }
+            while let Some((rec_id, _, _)) = rx.take_recovered() {
+                delivered.insert(rec_id);
+            }
+        }
+        assert_eq!(delivered.len(), 20);
+    }
+
+    #[test]
+    fn partial_batches_use_monotonic_binomial_tail_and_wider_source_lifetime() {
+        let mut tx = Tx::new(1400);
+        assert_eq!(SOURCE_LIFETIME, Duration::from_millis(160));
+        let now = Instant::now();
+        accept(&mut tx, 0, now);
+        assert_eq!(tx.expiry_deadline(), Some(now + Duration::from_millis(160)));
+        tx.expire(now + Duration::from_millis(159));
+        assert_eq!(tx.sources.len(), 1);
+        tx.expire(now + Duration::from_millis(160));
+        assert!(tx.sources.is_empty());
+
+        for loss in [30u32, 45u32] {
+            tx.set_loss_rate_pct(loss);
+            let mut prev_tail = 0usize;
+            for n in 3..=9usize {
+                tx.batch_sources = n;
+                let (early, tail) = tx.repair_targets();
+                assert!(tail >= prev_tail, "loss={loss} n={n}: {tail} < {prev_tail}");
+                assert!(tail <= (n * 200).div_ceil(100), "loss={loss} n={n}: tail={tail}");
+                assert!(early < tail, "loss={loss} n={n}: early={early} tail={tail}");
+                prev_tail = tail;
+            }
+        }
     }
 }

@@ -12,7 +12,10 @@ mod tests;
 #[cfg(test)]
 mod bench;
 
-use std::collections::VecDeque;
+use std::{
+    collections::VecDeque,
+    sync::atomic::{AtomicU32, Ordering},
+};
 
 use futures::task::AtomicWaker;
 use parking_lot::Mutex;
@@ -21,7 +24,7 @@ use tokio::sync::Notify;
 use crate::{
     foundation::{
         stats::{CounterHandle, LabelSet, LabelType, MetricName, StatsManager},
-        time::Instant,
+        time::{Duration, Instant},
     },
     packet::{PacketType, UDP_TUNNEL_HEADER_SIZE, ZCPacket},
     proto::{common::Flags, core_peer::peer::PeerConnFecStats},
@@ -34,6 +37,7 @@ pub(crate) const FEATURE: &str = "udp-fec-v1";
 const ENABLED_FEATURE: &str = "udp-fec-enabled";
 const KCP_FEATURE: &str = "udp-fec-kcp";
 const QUIC_FEATURE: &str = "udp-fec-quic";
+const IDLE_FEEDBACK_HOLD: Duration = Duration::from_secs(10);
 // A passive endpoint and forwarded traffic need not use the local TUN MTU.
 // Bound the actual frame by the UDP session limit, not by the local MTU.
 // This is a datagram limit, not a guarantee about the underlay path MTU.
@@ -53,7 +57,7 @@ pub(crate) fn max_symbol_size_for_tunnel(tunnel_type: &str) -> Option<usize> {
         None
     }
 }
-const DELIVERY_WINDOW: usize = 1024;
+const DELIVERY_WINDOW: usize = 2048;
 const EARLY_PACKET_LIMIT: usize = 32;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -115,6 +119,7 @@ struct State {
     rx: Option<Rx>,
     encode_kcp: bool,
     encode_quic: bool,
+    last_data_at: Option<Instant>,
     stats: PeerConnFecStats,
     metrics: Option<PeerConnFecMetrics>,
 }
@@ -155,6 +160,7 @@ pub(crate) struct PeerConnFec {
     reader_wake: AtomicWaker,
     local_features: Vec<String>,
     max_symbol_size: usize,
+    loss_rate_pct: AtomicU32,
 }
 
 impl PeerConnFec {
@@ -186,6 +192,7 @@ impl PeerConnFec {
                 rx: None,
                 encode_kcp: flags.enable_udp_fec_kcp,
                 encode_quic: flags.enable_udp_fec_quic,
+                last_data_at: None,
                 stats: PeerConnFecStats::default(),
                 metrics,
             }),
@@ -193,11 +200,39 @@ impl PeerConnFec {
             reader_wake: AtomicWaker::new(),
             local_features,
             max_symbol_size: max_symbol_size.min(MAX_SYMBOL_SIZE),
+            loss_rate_pct: AtomicU32::new(0),
         }
     }
 
     pub(crate) fn max_symbol_size(&self) -> usize {
         self.max_symbol_size
+    }
+
+    pub(crate) fn loss_rate_pct(&self) -> u32 {
+        self.loss_rate_pct.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_ping_loss_rate_pct(&self, ping_loss_pct: u32, _now: Instant) {
+        self.loss_rate_pct
+            .store(ping_loss_pct.min(100), Ordering::Relaxed);
+    }
+
+    pub(crate) fn needs_frequent_feedback(&self, now: Instant) -> bool {
+        let state = self.state.lock();
+        if state.phase != Phase::Active {
+            return false;
+        }
+        if self.loss_rate_pct() > 0 {
+            return true;
+        }
+        state
+            .last_data_at
+            .is_some_and(|at| now.saturating_duration_since(at) <= IDLE_FEEDBACK_HOLD)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn note_data_activity(&self, now: Instant) {
+        self.state.lock().last_data_at = Some(now);
     }
 
     pub(crate) fn is_active(&self) -> bool {
@@ -337,6 +372,7 @@ impl PeerConnFec {
                 return None;
             };
             state.stats.rx_sources += 1;
+            state.last_data_at = Some(now);
             if let Some(metrics) = &state.metrics {
                 metrics.rx_sources.inc();
                 metrics

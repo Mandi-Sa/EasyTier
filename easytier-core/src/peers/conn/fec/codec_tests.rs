@@ -142,10 +142,12 @@ fn dependent_rows_do_not_consume_equation_capacity() {
 
 #[test]
 fn equation_limit_evicts_rows_without_fabricating_solutions() {
-    let peers: Vec<_> = (0..100).map(|id| peer(id, 100)).collect();
+    let peers: Vec<_> = (0..EQUATION_LIMIT + 36)
+        .map(|id| peer(id, 100))
+        .collect();
     let now = Instant::now();
     let mut decoder = Decoder::new(MAX_SYMBOL_LEN);
-    for first in 0..99 {
+    for first in 0..EQUATION_LIMIT + 35 {
         decoder.repair(
             first as u64,
             2,
@@ -166,11 +168,12 @@ fn ring_eviction_discards_equations_with_unknown_old_columns() {
     let mut decoder = Decoder::new(MAX_SYMBOL_LEN);
     decoder.repair(0, 3, 1, &repair(1, &peers), now);
     assert_eq!(decoder.equations(), 1);
-    decoder.source(128, &peers[0], now);
+    let evicted_at = RECEIVE_WINDOW as u64;
+    decoder.source(evicted_at, &peers[0], now);
     assert_eq!(decoder.equations(), 0);
-    decoder.repair(128, 2, 2, &repair(2, &peers[..2]), now);
+    decoder.repair(evicted_at, 2, 2, &repair(2, &peers[..2]), now);
     let (id, recovered, _) = decoder.take_recovered().unwrap();
-    assert_eq!(id, 129);
+    assert_eq!(id, evicted_at + 1);
     assert_eq!(recovered, peers[1]);
     assert!(decoder.take_recovered().is_none());
 }
@@ -180,18 +183,19 @@ fn large_id_advances_and_u64_boundary_preserve_only_receive_window() {
     let now = Instant::now();
     let data = peer(0, 100);
     let mut decoder = Decoder::new(MAX_SYMBOL_LEN);
-    for id in 0..128 {
+    let w = RECEIVE_WINDOW as u64;
+    for id in 0..w {
         decoder.source(id, &data, now);
     }
-    assert_eq!(decoder.active_symbols(), 128);
-    decoder.source(254, &data, now);
+    assert_eq!(decoder.active_symbols(), RECEIVE_WINDOW);
+    decoder.source(w * 2 - 2, &data, now);
     assert_eq!(decoder.active_symbols(), 2);
-    decoder.source(382, &data, now);
+    decoder.source(w * 3 - 2, &data, now);
     assert_eq!(decoder.active_symbols(), 1);
     decoder.source(u64::MAX - 1, &data, now);
     decoder.source(u64::MAX, &data, now);
-    decoder.source(u64::MAX - 127, &data, now);
-    decoder.source(u64::MAX - 128, &data, now);
+    decoder.source(u64::MAX - (w - 1), &data, now);
+    decoder.source(u64::MAX - w, &data, now);
     assert_eq!(decoder.active_symbols(), 3);
     assert_eq!(decoder.highest, Some(u64::MAX));
     assert_reduced(&decoder);
@@ -235,8 +239,9 @@ fn elapsed_sources_and_repairs_cannot_revive_expired_ids() {
     assert_eq!(decoder.equations(), 0);
     assert!(decoder.take_recovered().is_none());
     assert_eq!(decoder.deadline(), None);
-    decoder.repair(128, 1, 1, &repair(1, &peers[..1]), later);
-    assert_eq!(decoder.take_recovered().unwrap().0, 128);
+    let fresh_id = RECEIVE_WINDOW as u64;
+    decoder.repair(fresh_id, 1, 1, &repair(1, &peers[..1]), later);
+    assert_eq!(decoder.take_recovered().unwrap().0, fresh_id);
     decoder.source(0, &peers[0], later);
     assert_eq!(decoder.active_symbols(), 1);
 }
@@ -279,7 +284,7 @@ fn expiry_drops_whole_rows_and_preserves_unrelated_fresh_sources() {
     assert_eq!(decoder.equations(), 0);
     assert_eq!(decoder.active_symbols(), 1);
     assert!(decoder.take_recovered().is_none());
-    assert_eq!(decoder.deadline(), Some(now + Duration::from_millis(300)));
+    assert_eq!(decoder.deadline(), Some(now + Duration::from_millis(100) + RECOVERY_LIFETIME));
     decoder.repair(0, 2, 2, &repair(2, &peers), now + RECOVERY_LIFETIME);
     assert_eq!(decoder.equations(), 0);
 }

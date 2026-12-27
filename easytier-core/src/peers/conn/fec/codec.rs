@@ -8,9 +8,9 @@ use crate::{
 use super::wire;
 
 pub(super) const WINDOW: usize = 20;
-pub(super) const RECEIVE_WINDOW: usize = 128;
-pub(super) const EQUATION_LIMIT: usize = 64;
-pub(super) const RECOVERY_LIFETIME: Duration = Duration::from_millis(200);
+pub(super) const RECEIVE_WINDOW: usize = 512;
+pub(super) const EQUATION_LIMIT: usize = 96;
+pub(super) const RECOVERY_LIFETIME: Duration = Duration::from_millis(400);
 
 /// Derive a nonzero coefficient independently for each position in a repair.
 /// These wrapping operations and constants are part of the wire format.
@@ -332,10 +332,11 @@ impl Decoder {
         }
         // An arriving source may replace a pivot. Move rows out, substitute,
         // and reinsert so collisions with later pivots are eliminated again.
-        // This uses fixed stack metadata, without cloning any symbol payload.
-        let mut rows: [Option<Row>; EQUATION_LIMIT] = std::array::from_fn(|_| self.rows.pop());
-        for row in rows.iter_mut().rev().filter_map(Option::take) {
-            let mut row = row;
+        // Move rows out into a temporary Vec so increasing EQUATION_LIMIT never
+        // inflates stack frames, without cloning any symbol payload.
+        let mut rows = std::mem::take(&mut self.rows);
+        self.rows.reserve(rows.len());
+        for mut row in rows.drain(..) {
             let factor = row.coefficients[slot];
             if factor != 0 {
                 row.add_data(factor, &self.slots[slot].symbol.as_ref().unwrap().data);

@@ -163,6 +163,7 @@ async fn writer<F: TunnelFilter + 'static>(
             let now = Instant::now();
             fec.expire(now);
             tx.expire(now);
+            tx.set_loss_rate_pct(fec.loss_rate_pct());
             if phase == Phase::Active && tx.repairs_due(now) {
                 for repair in tx.take_repairs(now) {
                     let bytes = repair.tunnel_payload().len() as u64;
@@ -194,10 +195,12 @@ async fn writer<F: TunnelFilter + 'static>(
             {
                 let bytes = frame.tunnel_payload().len() as u64;
                 write_one(&mut sink, frame, &fec, &mut tx).await?;
-                tx.accepted(id, packet.tunnel_payload(), Instant::now());
+                let accepted_at = Instant::now();
+                tx.accepted(id, packet.tunnel_payload(), accepted_at);
                 let mut state = fec.state.lock();
                 state.stats.tx_sources += 1;
                 state.stats.tx_source_bytes += bytes;
+                state.last_data_at = Some(accepted_at);
                 if let Some(metrics) = &state.metrics {
                     metrics.tx_sources.inc();
                     metrics.tx_source_bytes.add(bytes);
