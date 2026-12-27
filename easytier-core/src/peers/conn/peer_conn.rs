@@ -1681,6 +1681,7 @@ impl PeerConn {
         let ctrl_sender = self.ctrl_resp_sender.clone();
         let conn_info_for_instrument = self.get_conn_info();
         let context = self.context.clone();
+        let fec = self.fec.clone();
         let ingress = PeerPacketIngress::Peer {
             peer_id: self.get_peer_id(),
             conn_id: self.conn_id,
@@ -1716,7 +1717,10 @@ impl PeerConn {
                     {
                         continue;
                     }
-                    let Some(peer_mgr_hdr) = zc_packet.mut_peer_manager_header() else {
+                    let Some((packet_type, from_id, to_id)) = zc_packet
+                        .peer_manager_header()
+                        .map(|h| (h.packet_type, h.from_peer_id.get(), h.to_peer_id.get()))
+                    else {
                         tracing::error!(
                             "unexpected packet: {:?}, cannot decode peer manager hdr",
                             zc_packet
@@ -1724,15 +1728,36 @@ impl PeerConn {
                         break;
                     };
 
-                    if peer_mgr_hdr.packet_type == PacketType::Ping as u8 {
+                    if packet_type == PacketType::Ping as u8 {
                         context.record_control_rx(&control_network_name, buf_len);
-                        peer_mgr_hdr.packet_type = PacketType::Pong as u8;
-                        if let Err(e) = sink.send(zc_packet).await {
+                        let reply = if let Some(fec) = fec.as_ref().filter(|f| f.feedback_enabled())
+                            && zc_packet.payload().len() >= 4
+                        {
+                            let (wire_loss, residual_loss) = fec
+                                .rx_feedback_snapshot(crate::foundation::time::Instant::now())
+                                .unwrap_or((u8::MAX, 0));
+                            let mut buf = [0u8; 8];
+                            buf[..4].copy_from_slice(&zc_packet.payload()[..4]);
+                            buf[4..6].copy_from_slice(
+                                &crate::peers::conn::peer_conn_ping::FEC_FEEDBACK_MAGIC,
+                            );
+                            buf[6] = wire_loss;
+                            buf[7] = residual_loss;
+                            let mut pong = ZCPacket::new_with_payload(&buf);
+                            pong.fill_peer_manager_hdr(from_id, to_id, PacketType::Pong as u8);
+                            pong
+                        } else {
+                            zc_packet.mut_peer_manager_header().unwrap().packet_type =
+                                PacketType::Pong as u8;
+                            zc_packet
+                        };
+                        let reply_len = reply.buf_len() as u64;
+                        if let Err(e) = sink.send(reply).await {
                             tracing::error!(?e, "peer conn send req error");
                         } else {
-                            context.record_control_tx(&control_network_name, buf_len);
+                            context.record_control_tx(&control_network_name, reply_len);
                         }
-                    } else if peer_mgr_hdr.packet_type == PacketType::Pong as u8 {
+                    } else if packet_type == PacketType::Pong as u8 {
                         context.record_control_rx(&control_network_name, buf_len);
                         if let Err(e) = ctrl_sender.send(zc_packet) {
                             tracing::error!(?e, "peer conn send ctrl resp error");

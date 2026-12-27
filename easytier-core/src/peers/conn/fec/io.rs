@@ -164,6 +164,8 @@ async fn writer<F: TunnelFilter + 'static>(
             fec.expire(now);
             tx.expire(now);
             tx.set_loss_rate_pct(fec.loss_rate_pct());
+            fec.set_tx_pps(tx.recent_tx_pps());
+            tx.set_congestion_guarded(fec.congestion_guarded());
             if phase == Phase::Active && tx.repairs_due(now) {
                 for repair in tx.take_repairs(now) {
                     let bytes = repair.tunnel_payload().len() as u64;

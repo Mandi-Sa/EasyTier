@@ -610,3 +610,101 @@ async fn failed_write_closes_receive_stream_and_does_not_commit_source() {
     assert!(fec.state.lock().rx.is_none());
     assert!(sender.send(source(2, 32)).await.is_err());
 }
+
+
+#[test]
+fn rx_loss_tracker_measures_one_way_wire_and_residual_loss() {
+    use super::{DeliveryWindow, RxLossTracker};
+    let now = Instant::now();
+    let mut delivered = DeliveryWindow::new();
+    let mut tracker = RxLossTracker::new(now);
+    for id in 0..100u64 {
+        if id % 5 >= 2 {
+            delivered.insert(id);
+            tracker.on_source(id, now, &delivered, false);
+        } else if id % 10 == 0 {
+            delivered.insert(id);
+        }
+    }
+    let (wire_before, _) = tracker.snapshot(now, &delivered).unwrap();
+    assert!((38..=42).contains(&wire_before), "wire_before={wire_before}");
+    let (wire_after, residual_after) = tracker
+        .snapshot(now + codec::RECOVERY_LIFETIME, &delivered)
+        .unwrap();
+    assert!((38..=42).contains(&wire_after), "wire_after={wire_after}");
+    assert_eq!(residual_after, 29);
+
+    let mut rt = RxLossTracker::new(now);
+    let d = DeliveryWindow::new();
+    rt.on_repair(0, 10, now, &d);
+    rt.on_repair(0, 9, now, &d);
+    rt.on_repair(0, 11, now, &d);
+    rt.on_repair(0, 12, now, &d);
+    assert!(rt.seen_repair_wire.highest == Some(12));
+}
+
+#[test]
+fn closed_loop_feedback_adjusts_headroom_and_falls_back_when_idle() {
+    let fec = PeerConnFec::new(
+        &Flags {
+            enable_udp_fec: true,
+            ..Default::default()
+        },
+        None,
+    );
+    fec.set_remote_features(&[FEATURE.to_owned(), super::FEEDBACK_FEATURE.to_owned()]);
+    let t0 = Instant::now();
+    fec.apply_remote_feedback(30, 5, t0);
+    assert_eq!(fec.loss_rate_pct(), 35);
+    fec.apply_remote_feedback(30, 0, t0 + Duration::from_secs(1));
+    assert_eq!(fec.loss_rate_pct(), 32);
+    fec.set_ping_loss_rate_pct(80, t0 + Duration::from_secs(3));
+    assert_eq!(fec.loss_rate_pct(), 32);
+    fec.set_ping_loss_rate_pct(12, t0 + Duration::from_secs(8));
+    assert_eq!(fec.loss_rate_pct(), 12);
+}
+
+#[test]
+fn self_congestion_guard_distinguishes_bottleneck_bloat_from_exogenous_loss() {
+    let fec = PeerConnFec::new(
+        &Flags {
+            enable_udp_fec: true,
+            ..Default::default()
+        },
+        None,
+    );
+    fec.set_remote_features(&[FEATURE.to_owned(), super::FEEDBACK_FEATURE.to_owned()]);
+    let t0 = Instant::now();
+
+    fec.set_tx_pps(500);
+    fec.update_rtt_estimate(200_000, 30_000, 115_000, 220_000);
+    fec.apply_remote_feedback(40, 0, t0);
+    assert!(!fec.congestion_guarded());
+    assert_eq!(fec.loss_rate_pct(), 40);
+
+    fec.update_rtt_estimate(220_000, 40_000, 30_000, 250_000);
+    fec.apply_remote_feedback(25, 8, t0 + Duration::from_secs(1));
+    assert!(fec.congestion_guarded());
+    assert_eq!(fec.loss_rate_pct(), 25);
+
+    fec.set_tx_pps(30);
+    fec.apply_remote_feedback(25, 5, t0 + Duration::from_secs(2));
+    assert!(!fec.congestion_guarded());
+    assert!(fec.loss_rate_pct() > 25);
+
+    fec.set_tx_pps(400);
+    fec.update_rtt_estimate(45_000, 5_000, 30_000, 45_000);
+    fec.apply_remote_feedback(20, 0, t0 + Duration::from_secs(3));
+    assert!(!fec.congestion_guarded());
+
+    fec.update_rtt_estimate(135_000, 10_000, 110_000, 135_000);
+    fec.apply_remote_feedback(10, 4, t0 + Duration::from_secs(4));
+    assert!(!fec.congestion_guarded());
+    fec.apply_remote_feedback(20, 6, t0 + Duration::from_secs(5));
+    assert!(!fec.congestion_guarded());
+    fec.apply_remote_feedback(32, 10, t0 + Duration::from_secs(6));
+    assert!(fec.congestion_guarded());
+    assert_eq!(fec.loss_rate_pct(), 32);
+    fec.apply_remote_feedback(6, 0, t0 + Duration::from_secs(7));
+    assert!(!fec.congestion_guarded());
+}

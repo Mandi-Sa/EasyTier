@@ -26,8 +26,18 @@ use crate::{
 
 #[derive(Debug)]
 enum PingResponse {
-    Pong(u128),
+    Pong(u128, Option<(u8, u8)>),
     LivenessEcho,
+}
+
+pub(super) const FEC_FEEDBACK_MAGIC: [u8; 2] = [0xFE, 0xC1];
+
+fn parse_pong_feedback(payload: &[u8]) -> Option<(u8, u8)> {
+    if payload.len() >= 8 && payload[4..6] == FEC_FEEDBACK_MAGIC && payload[6] <= 100 {
+        Some((payload[6], payload[7].min(100)))
+    } else {
+        None
+    }
 }
 
 const QUEUE_RTT_WINDOW: Duration = Duration::from_secs(5 * 60);
@@ -39,9 +49,8 @@ const DEFAULT_MAX_CONSECUTIVE_PING_LOSS: u32 = 5;
 // unprotected ping drops happen routinely by chance; 15 cuts false disconnects
 // while still detecting a genuinely dead peer in ~15s.
 const FEC_ACTIVE_MAX_CONSECUTIVE_PING_LOSS: u32 = 15;
-// Keep probing at least every 2s while FEC is actively carrying traffic or loss
-// so adaptive redundancy responds promptly, while preserving normal exponential
-// backoff on idle zero-loss connections.
+// Keep probing at least every 2s while FEC is active so adaptive redundancy
+// observes raw loss promptly instead of stalling at 32s backoff.
 const FEC_ACTIVE_MAX_PING_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Only unprobed Ping/Pong rounds are unbiased raw-loss samples; when a
@@ -67,6 +76,8 @@ fn effective_max_ping_interval(
 ) -> Duration {
     if fast_ping {
         Duration::from_secs(1)
+    } else if fec.is_some_and(|fec| fec.feedback_enabled() && fec.needs_frequent_feedback(now)) {
+        base.min(Duration::from_secs(1))
     } else if fec.is_some_and(|fec| fec.is_active() && fec.needs_frequent_feedback(now)) {
         base.min(FEC_ACTIVE_MAX_PING_INTERVAL)
     } else {
@@ -78,6 +89,8 @@ fn effective_max_ping_interval(
 struct QueueDelayEstimate {
     samples: VecDeque<(Instant, u32)>,
     baseline_us: Option<u32>,
+    srtt_us: Option<u32>,
+    rttvar_us: u32,
 }
 
 impl QueueDelayEstimate {
@@ -90,6 +103,18 @@ impl QueueDelayEstimate {
             self.samples.pop_front();
         }
         self.samples.push_back((now, rtt_us));
+
+        match self.srtt_us {
+            None => {
+                self.srtt_us = Some(rtt_us);
+                self.rttvar_us = (rtt_us / 4).min(50_000);
+            }
+            Some(srtt) => {
+                let diff = srtt.abs_diff(rtt_us);
+                self.rttvar_us = (self.rttvar_us.saturating_mul(3).saturating_add(diff)) / 4;
+                self.srtt_us = Some((srtt.saturating_mul(7).saturating_add(rtt_us)) / 8);
+            }
+        }
 
         let minimum_us = self
             .samples
@@ -107,6 +132,18 @@ impl QueueDelayEstimate {
         baseline_us
             .saturating_mul(QUEUE_RTT_MULTIPLIER)
             .max(MIN_QUEUE_DELAY_US)
+    }
+
+    fn srtt_us(&self) -> u32 {
+        self.srtt_us.unwrap_or(0)
+    }
+
+    fn rttvar_us(&self) -> u32 {
+        self.rttvar_us
+    }
+
+    fn baseline_us(&self) -> u32 {
+        self.baseline_us.unwrap_or(0)
     }
 }
 
@@ -297,13 +334,13 @@ impl PeerConnPinger {
                 match receiver.recv().await {
                     Ok(p) => {
                         let payload = p.payload();
-                        let Ok(seq_buf) = payload[0..4].try_into() else {
+                        let Some(seq_bytes) = payload.get(..4) else {
                             tracing::debug!("pingpong recv invalid packet, continue");
                             continue;
                         };
-                        let resp_seq = u32::from_le_bytes(seq_buf);
+                        let resp_seq = u32::from_le_bytes(seq_bytes.try_into().unwrap());
                         if resp_seq == seq {
-                            break;
+                            return Ok(parse_pong_feedback(payload));
                         }
                     }
                     Err(e) => {
@@ -314,18 +351,17 @@ impl PeerConnPinger {
                     }
                 }
             }
-            Ok(())
         };
         let resp = timeout(Duration::from_secs(2), async {
             if let Some(token) = liveness_token {
                 tokio::select! {
-                    ret = wait_for_pong => ret.map(|()| PingResponse::Pong(now.elapsed().as_micros())),
+                    ret = wait_for_pong => ret.map(|fb| PingResponse::Pong(now.elapsed().as_micros(), fb)),
                     () = self.liveness.wait_for_echo(token) => Ok(PingResponse::LivenessEcho),
                 }
             } else {
                 wait_for_pong
                     .await
-                    .map(|()| PingResponse::Pong(now.elapsed().as_micros()))
+                    .map(|fb| PingResponse::Pong(now.elapsed().as_micros(), fb))
             }
         })
         .await;
@@ -346,7 +382,7 @@ impl PeerConnPinger {
 
         // one with 1% precision
         let loss_rate_stats_1 = WindowLatency::new(100);
-        // Faster 12-sample window for adaptive FEC redundancy tracking.
+        // Faster 12-sample window for fallback FEC redundancy tracking when idle or on legacy peers.
         let fec_loss_window = WindowLatency::new(12);
         // disconnect the connection if lost 5 pingpong consecutively
         let loss_counter = Arc::new(AtomicU32::new(0));
@@ -404,11 +440,19 @@ impl PeerConnPinger {
             if let Ok(response) = &ret {
                 // A liveness echo proves reachability, not prompt delivery of a
                 // queued packet. Only a matching Pong supplies an RTT sample.
-                if let PingResponse::Pong(lat) = response {
+                if let PingResponse::Pong(lat, _) = response {
                     let rtt_us = *lat as u32;
                     self.latency_stats.record_latency(rtt_us);
                     let max_delay_us = queue_delay_estimate.record(Instant::now(), rtt_us);
                     self.sink.set_max_queue_delay_us(max_delay_us);
+                    if let Some(fec) = &self.fec {
+                        fec.update_rtt_estimate(
+                            queue_delay_estimate.srtt_us(),
+                            queue_delay_estimate.rttvar_us(),
+                            queue_delay_estimate.baseline_us(),
+                            rtt_us,
+                        );
+                    }
                 }
                 if let Some(token) = liveness_token {
                     self.liveness.finish_probe(token);
@@ -421,9 +465,14 @@ impl PeerConnPinger {
             }
 
             if let Some(fec) = &self.fec {
-                let recent_loss =
-                    (fec_loss_window.get_latency_us::<f64>() * 100.0).round() as u32;
-                fec.set_ping_loss_rate_pct(recent_loss, Instant::now());
+                let now = Instant::now();
+                if let Ok(PingResponse::Pong(_, Some((wire_loss, residual_loss)))) = &ret {
+                    fec.apply_remote_feedback(*wire_loss, *residual_loss, now);
+                } else {
+                    let recent_loss =
+                        (fec_loss_window.get_latency_us::<f64>() * 100.0).round() as u32;
+                    fec.set_ping_loss_rate_pct(recent_loss, now);
+                }
             }
 
             let loss_rate_1: f64 = loss_rate_stats_1.get_latency_us();
@@ -541,7 +590,7 @@ mod tests {
             }
             panic!("queued Ping was not delivered");
         });
-        let PingResponse::Pong(rtt) = timeout(Duration::from_secs(1), probe)
+        let PingResponse::Pong(rtt, _) = timeout(Duration::from_secs(1), probe)
             .await
             .unwrap()
             .unwrap()
@@ -763,17 +812,20 @@ mod tests {
             },
             None,
         );
+        // Inactive FEC does not alter ping backoff.
         assert_eq!(
             effective_max_ping_interval(base, false, Some(&fec_state), now),
             base
         );
 
+        // Active but idle with zero loss preserves normal exponential backoff for battery/scale.
         fec_state.set_remote_features(&[fec::FEATURE.to_owned()]);
         assert_eq!(
             effective_max_ping_interval(base, false, Some(&fec_state), now),
             base
         );
 
+        // Recent traffic caps legacy FEC probing to 2s, then relaxes after idle hold.
         fec_state.note_data_activity(now);
         assert_eq!(
             effective_max_ping_interval(base, false, Some(&fec_state), now),
@@ -789,6 +841,7 @@ mod tests {
             base
         );
 
+        // Non-zero loss keeps probing active even while idle until loss clears.
         fec_state.set_ping_loss_rate_pct(15, now + Duration::from_secs(11));
         assert_eq!(
             effective_max_ping_interval(
@@ -807,7 +860,7 @@ mod tests {
 
     #[test]
     fn fec_loss_sample_skips_liveness_probed_rounds() {
-        let pong = Ok(PingResponse::Pong(120_000));
+        let pong = Ok(PingResponse::Pong(120_000, None));
         let echo = Ok(PingResponse::LivenessEcho);
         let timeout_err = Err(Error::WaitRespError("timeout".to_owned()));
 
@@ -815,8 +868,53 @@ mod tests {
         assert_eq!(fec_loss_sample(false, &echo), None);
         assert_eq!(fec_loss_sample(false, &timeout_err), Some(1));
 
+        // Probed rounds are skipped so LivenessEcho cannot censor losses while
+        // still counting Pong wins.
         assert_eq!(fec_loss_sample(true, &pong), None);
         assert_eq!(fec_loss_sample(true, &echo), None);
         assert_eq!(fec_loss_sample(true, &timeout_err), None);
+    }
+
+    #[test]
+    fn pong_feedback_parsing_and_interval_cap() {
+        use crate::peers::conn::fec;
+        use crate::proto::common::Flags;
+
+        // Legacy 4-byte pong, idle marker (0xFF), and bad magic are ignored.
+        assert_eq!(parse_pong_feedback(&[1, 2, 3, 4]), None);
+        assert_eq!(parse_pong_feedback(&[1, 2, 3, 4, 0xFE, 0xC1, 0xFF, 0]), None);
+        assert_eq!(parse_pong_feedback(&[1, 2, 3, 4, 0x00, 0x00, 20, 5]), None);
+        assert_eq!(
+            parse_pong_feedback(&[1, 2, 3, 4, 0xFE, 0xC1, 35, 12]),
+            Some((35, 12))
+        );
+        assert_eq!(
+            parse_pong_feedback(&[1, 2, 3, 4, 0xFE, 0xC1, 35, 150]),
+            Some((35, 100))
+        );
+
+        let fec_state = PeerConnFec::new(
+            &Flags {
+                enable_udp_fec: true,
+                ..Default::default()
+            },
+            None,
+        );
+        fec_state.set_remote_features(&[
+            fec::FEATURE.to_owned(),
+            fec::FEEDBACK_FEATURE.to_owned(),
+        ]);
+        assert!(fec_state.feedback_enabled());
+        let now = Instant::now();
+        // Idle zero-loss feedback peer backs off normally until traffic or loss arrives.
+        assert_eq!(
+            effective_max_ping_interval(Duration::from_secs(32), false, Some(&fec_state), now),
+            Duration::from_secs(32)
+        );
+        fec_state.note_data_activity(now);
+        assert_eq!(
+            effective_max_ping_interval(Duration::from_secs(32), false, Some(&fec_state), now),
+            Duration::from_secs(1)
+        );
     }
 }

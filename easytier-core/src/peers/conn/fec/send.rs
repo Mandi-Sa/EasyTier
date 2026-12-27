@@ -34,6 +34,10 @@ struct Source {
 pub(super) struct Tx {
     max_symbol_len: usize,
     sources: VecDeque<Source>,
+    congestion_guarded: bool,
+    tx_pps_window_start: Option<Instant>,
+    tx_pps_count: u32,
+    recent_tx_pps: u32,
     next_source: u64,
     next_repair: u32,
     exhausted: bool,
@@ -49,6 +53,10 @@ impl Tx {
         Self {
             max_symbol_len: max_symbol_len.min(u16::MAX as usize + 2),
             sources: VecDeque::with_capacity(codec::WINDOW),
+            congestion_guarded: false,
+            tx_pps_window_start: None,
+            tx_pps_count: 0,
+            recent_tx_pps: 0,
             next_source: 0,
             next_repair: 0,
             exhausted: false,
@@ -62,6 +70,31 @@ impl Tx {
 
     pub fn set_loss_rate_pct(&mut self, loss_rate_pct: u32) {
         self.loss_rate_pct = loss_rate_pct.min(100);
+    }
+
+    pub fn set_congestion_guarded(&mut self, guarded: bool) {
+        self.congestion_guarded = guarded;
+    }
+
+    pub fn recent_tx_pps(&self) -> u32 {
+        self.recent_tx_pps.max(self.tx_pps_count)
+    }
+
+    fn note_tx_rate(&mut self, now: Instant) {
+        match self.tx_pps_window_start {
+            None => {
+                self.tx_pps_window_start = Some(now);
+                self.tx_pps_count = 1;
+            }
+            Some(start) if now.saturating_duration_since(start) >= Duration::from_secs(1) => {
+                self.recent_tx_pps = self.tx_pps_count;
+                self.tx_pps_window_start = Some(now);
+                self.tx_pps_count = 1;
+            }
+            Some(_) => {
+                self.tx_pps_count = self.tx_pps_count.saturating_add(1);
+            }
+        }
     }
 
     fn is_sparse_paced(&self) -> bool {
@@ -91,7 +124,10 @@ impl Tx {
         if n == 0 {
             return (0, 0);
         }
-        let pct = adaptive_repair_pct(self.loss_rate_pct);
+        let mut pct = adaptive_repair_pct(self.loss_rate_pct);
+        if self.congestion_guarded && n > SPARSE_TAIL_MAX_SOURCES {
+            pct = pct.min(30);
+        }
         let mut early = (n * pct) / 100;
         let mut tail = (n * pct).div_ceil(100);
         // Protect sparse interactive bursts under heavy loss without inflating
@@ -116,6 +152,9 @@ impl Tx {
             tail = tail.max(3);
         } else if self.loss_rate_pct >= 20 {
             tail = tail.max(2);
+        }
+        if self.congestion_guarded && n > SPARSE_TAIL_MAX_SOURCES {
+            tail = tail.min((n * 30).div_ceil(100));
         }
         // Keep at least one repair for the batch deadline on partial bursts so a
         // short micro-burst cannot drop every copy at once.
@@ -158,6 +197,7 @@ impl Tx {
             symbol,
             accepted_at: now,
         });
+        self.note_tx_rate(now);
         self.next_source = id + 1;
         // If a new packet arrives after paced tail repairs have already begun for an
         // earlier sparse packet, start a fresh sparse batch so the newcomer gets full
@@ -279,6 +319,14 @@ impl Tx {
             .is_some_and(|source| source.accepted_at + SOURCE_LIFETIME <= now)
         {
             self.sources.pop_front();
+        }
+        if self
+            .tx_pps_window_start
+            .is_some_and(|start| now.saturating_duration_since(start) >= Duration::from_secs(2))
+        {
+            self.tx_pps_window_start = None;
+            self.tx_pps_count = 0;
+            self.recent_tx_pps = 0;
         }
     }
 
