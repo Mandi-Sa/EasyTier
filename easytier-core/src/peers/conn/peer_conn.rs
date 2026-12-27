@@ -1773,6 +1773,9 @@ impl PeerConn {
             self.max_ping_interval(),
         );
         pingpong.fast_ping = self.fast_ping.clone();
+        if let Some(fec) = &self.fec {
+            pingpong.set_fec(fec.clone());
+        }
 
         let close_event_notifier = self.close_event_notifier.clone();
         let conn_id = self.conn_id;

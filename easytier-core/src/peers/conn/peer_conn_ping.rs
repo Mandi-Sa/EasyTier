@@ -17,7 +17,7 @@ use crate::{
     config::PeerId,
     foundation::time::{Instant, Interval, interval, timeout},
     packet::{PacketType, ZCPacket},
-    peers::{conn::peer_conn_liveness::PeerConnLiveness, context::ArcPeerContext, error::Error},
+    peers::{conn::{fec::PeerConnFec, peer_conn_liveness::PeerConnLiveness}, context::ArcPeerContext, error::Error},
     tunnel::{
         mpsc::MpscTunnelSender,
         stats::{Throughput, WindowLatency},
@@ -33,6 +33,12 @@ enum PingResponse {
 const QUEUE_RTT_WINDOW: Duration = Duration::from_secs(5 * 60);
 const QUEUE_RTT_MULTIPLIER: u32 = 2;
 const MIN_QUEUE_DELAY_US: u32 = 50_000;
+const DEFAULT_MAX_CONSECUTIVE_PING_LOSS: u32 = 5;
+// Control pings intentionally bypass FEC so PeerConnPinger observes raw underlay
+// loss. On a 40-50% loss datagram link protected by active FEC, 5 consecutive
+// unprotected ping drops happen routinely by chance; 15 cuts false disconnects
+// while still detecting a genuinely dead peer in ~15s.
+const FEC_ACTIVE_MAX_CONSECUTIVE_PING_LOSS: u32 = 15;
 
 #[derive(Default)]
 struct QueueDelayEstimate {
@@ -177,6 +183,7 @@ pub struct PeerConnPinger {
     network_name: String,
     liveness: PeerConnLiveness,
     max_interval: Duration,
+    fec: Option<Arc<PeerConnFec>>,
 }
 
 impl std::fmt::Debug for PeerConnPinger {
@@ -216,6 +223,19 @@ impl PeerConnPinger {
             network_name,
             liveness,
             max_interval,
+            fec: None,
+        }
+    }
+
+    pub(super) fn set_fec(&mut self, fec: Arc<PeerConnFec>) {
+        self.fec = Some(fec);
+    }
+
+    fn max_consecutive_loss(&self) -> u32 {
+        if self.fec.as_ref().is_some_and(|fec| fec.is_active()) {
+            FEC_ACTIVE_MAX_CONSECUTIVE_PING_LOSS
+        } else {
+            DEFAULT_MAX_CONSECUTIVE_PING_LOSS
         }
     }
 
@@ -374,7 +394,7 @@ impl PeerConnPinger {
                 my_node_id
             );
 
-            if loss_counter.load(Ordering::Relaxed) >= 5 {
+            if loss_counter.load(Ordering::Relaxed) >= self.max_consecutive_loss() {
                 tracing::warn!(
                     ?ret,
                     ?self,
@@ -625,6 +645,53 @@ mod tests {
         assert!(
             result.is_err(),
             "matching business-packet echoes did not keep the connection alive"
+        );
+    }
+
+    #[tokio::test]
+    async fn active_fec_raises_consecutive_ping_loss_limit() {
+        use crate::peers::conn::fec;
+        use crate::proto::common::Flags;
+
+        let (local_transport, _remote_transport) = create_ring_tunnel_pair();
+        let local_tunnel = MpscTunnel::new(local_transport, None);
+        let (ctrl_sender, _) = broadcast::channel(16);
+        let mut pinger = PeerConnPinger::new(
+            1,
+            2,
+            local_tunnel.get_sink(),
+            ctrl_sender,
+            Arc::new(WindowLatency::new(15)),
+            Arc::new(AtomicU32::new(0)),
+            Arc::new(Throughput::new()),
+            Arc::new(NoopPeerContext::default()),
+            "test".to_owned(),
+            PeerConnLiveness::new(),
+            Duration::from_secs(32),
+        );
+        assert_eq!(
+            pinger.max_consecutive_loss(),
+            DEFAULT_MAX_CONSECUTIVE_PING_LOSS
+        );
+
+        let fec_state = Arc::new(PeerConnFec::new(
+            &Flags {
+                enable_udp_fec: true,
+                ..Default::default()
+            },
+            None,
+        ));
+        pinger.set_fec(fec_state.clone());
+        // Before FEC negotiates active, keep the default threshold.
+        assert_eq!(
+            pinger.max_consecutive_loss(),
+            DEFAULT_MAX_CONSECUTIVE_PING_LOSS
+        );
+
+        fec_state.set_remote_features(&[fec::FEATURE.to_owned()]);
+        assert_eq!(
+            pinger.max_consecutive_loss(),
+            FEC_ACTIVE_MAX_CONSECUTIVE_PING_LOSS
         );
     }
 }

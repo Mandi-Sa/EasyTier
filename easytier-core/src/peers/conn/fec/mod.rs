@@ -200,6 +200,10 @@ impl PeerConnFec {
         self.max_symbol_size
     }
 
+    pub(crate) fn is_active(&self) -> bool {
+        self.state.lock().phase == Phase::Active
+    }
+
     pub(crate) fn local_features(&self) -> &[String] {
         &self.local_features
     }
