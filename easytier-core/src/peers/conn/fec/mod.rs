@@ -36,10 +36,37 @@ pub(crate) use io::PeerConnFecIo;
 pub(crate) const FEATURE: &str = "udp-fec-v1";
 pub(crate) const FEEDBACK_FEATURE: &str = "udp-fec-feedback-v1";
 pub(crate) const HARQ_FEATURE: &str = "udp-fec-harq-v1";
+pub(crate) const V2_FEATURE: &str = "udp-fec-v2";
 const NACK_COALESCE_INTERVAL: Duration = Duration::from_millis(20);
 const NACK_MAX_ROUNDS: u8 = 2;
 const NACK_TRACK_LIMIT: usize = 128;
 const INCOMING_NACK_LIMIT: usize = 64;
+const OWD_BUCKET_DURATION: Duration = Duration::from_secs(30);
+const OWD_BUCKETS: usize = 4;
+const CLEAN_NACK_QUIET_WINDOW: Duration = Duration::from_secs(6);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RemoteFeedback {
+    pub wire_loss_pct: u8,
+    pub residual_loss_pct: u8,
+    pub max_burst_loss: u8,
+    pub owd_queue_ms: u16,
+    pub rx_rate_8k: u16,
+    pub has_v2: bool,
+}
+
+impl RemoteFeedback {
+    pub(crate) fn v1(wire_loss_pct: u8, residual_loss_pct: u8) -> Self {
+        Self {
+            wire_loss_pct,
+            residual_loss_pct,
+            max_burst_loss: 0,
+            owd_queue_ms: 0,
+            rx_rate_8k: 0,
+            has_v2: false,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct HarqTimings {
@@ -65,10 +92,10 @@ pub(super) fn harq_timings(srtt_ms: u32, rttvar_ms: u32) -> HarqTimings {
     } else {
         rttvar_ms.min(250)
     };
-    let init_ms = (20 + var.saturating_mul(3) + rtt / 4).clamp(40, 200);
+    let init_ms = (35 + var.saturating_mul(3) + rtt / 3).clamp(45, 240);
     let retry_ms = (rtt + rtt / 4 + var.saturating_mul(2) + 30).clamp(60, 800);
     let max_age_ms = (init_ms + retry_ms + rtt + 100).clamp(350, 1800);
-    let replay_ms = (max_age_ms + rtt / 2 + 100).clamp(450, 2000);
+    let replay_ms = (max_age_ms + rtt / 2 + 100).clamp(450, 2200);
     let dedup_ms = (rtt / 2).clamp(25, 150);
     let max_useful_replay_pps = (send::REPLAY_LIMIT as u32 * 1000) / rtt.max(20);
     HarqTimings {
@@ -83,8 +110,8 @@ pub(super) fn harq_timings(srtt_ms: u32, rttvar_ms: u32) -> HarqTimings {
 const ENABLED_FEATURE: &str = "udp-fec-enabled";
 const KCP_FEATURE: &str = "udp-fec-kcp";
 const QUIC_FEATURE: &str = "udp-fec-quic";
-const RX_LOSS_BUCKET: Duration = Duration::from_secs(2);
-const FEEDBACK_IDLE_FALLBACK: Duration = Duration::from_secs(6);
+const RX_LOSS_BUCKET: Duration = Duration::from_secs(1);
+const FEEDBACK_IDLE_FALLBACK: Duration = Duration::from_secs(15);
 const IDLE_FEEDBACK_HOLD: Duration = Duration::from_secs(10);
 const SEEN_REPAIR_WINDOW: usize = 512;
 const AUDIT_QUEUE_LIMIT: usize = 2048;
@@ -195,22 +222,106 @@ impl SeenRepairWindow {
     }
 }
 
+/// LEDBAT-style (RFC 6817) clock-offset-free forward one-way queueing delay tracker.
+/// Uses 4 x 30s rolling minimum buckets (120s horizon) so crystal drift does not
+/// accumulate while standing queues do not immediately poison the propagation floor.
+struct OwdTracker {
+    anchor_offset: Option<u32>,
+    buckets: [Option<(Instant, i32)>; OWD_BUCKETS],
+    bucket_idx: usize,
+    latest_queue_ms: u16,
+    squeue_ms: u32,
+    var_ms: u32,
+    samples: u32,
+}
+
+impl OwdTracker {
+    fn new() -> Self {
+        Self {
+            anchor_offset: None,
+            buckets: [None; OWD_BUCKETS],
+            bucket_idx: 0,
+            latest_queue_ms: 0,
+            squeue_ms: 0,
+            var_ms: 0,
+            samples: 0,
+        }
+    }
+
+    fn record(&mut self, tx_ts_ms: u32, rx_now_ms: u32, now: Instant) -> u16 {
+        let raw_diff = rx_now_ms.wrapping_sub(tx_ts_ms);
+        let anchor = *self.anchor_offset.get_or_insert(raw_diff);
+        let rel_owd = raw_diff.wrapping_sub(anchor) as i32;
+
+        // Rotate bucket every 30s so slow oscillator drift resets cleanly.
+        let rotate = self.buckets[self.bucket_idx]
+            .is_some_and(|(started, _)| now.saturating_duration_since(started) >= OWD_BUCKET_DURATION);
+        if rotate {
+            self.bucket_idx = (self.bucket_idx + 1) % OWD_BUCKETS;
+            self.buckets[self.bucket_idx] = Some((now, rel_owd));
+        } else {
+            match self.buckets[self.bucket_idx] {
+                Some((started, min_v)) => {
+                    self.buckets[self.bucket_idx] = Some((started, min_v.min(rel_owd)));
+                }
+                None => {
+                    self.buckets[self.bucket_idx] = Some((now, rel_owd));
+                }
+            }
+        }
+
+        let max_age = OWD_BUCKET_DURATION * (OWD_BUCKETS as u32);
+        let base_owd = self
+            .buckets
+            .iter()
+            .filter_map(|b| {
+                b.and_then(|(started, min_v)| {
+                    (now.saturating_duration_since(started) <= max_age).then_some(min_v)
+                })
+            })
+            .min()
+            .unwrap_or(rel_owd);
+
+        let queue_ms = (rel_owd - base_owd).clamp(0, u16::MAX as i32) as u16;
+        self.latest_queue_ms = queue_ms;
+        let q = queue_ms as u32;
+        if self.samples == 0 {
+            self.squeue_ms = q;
+            self.var_ms = (q / 2).min(50);
+        } else {
+            let diff = self.squeue_ms.abs_diff(q);
+            self.var_ms = (self.var_ms.saturating_mul(3).saturating_add(diff)) / 4;
+            self.squeue_ms = (self.squeue_ms.saturating_mul(7).saturating_add(q)) / 8;
+        }
+        self.samples = self.samples.saturating_add(1);
+        queue_ms
+    }
+
+    fn latest_queue_ms(&self) -> u16 {
+        self.latest_queue_ms
+    }
+}
+
 #[derive(Default, Clone, Copy)]
 struct LossBucket {
     expected_wire: u64,
     received_wire: u64,
+    rx_bytes: u64,
     audited_sources: u64,
     missed_sources: u64,
+    max_burst_loss: u8,
 }
 
 struct RxLossTracker {
     prev: LossBucket,
     curr: LossBucket,
+    prev_started: Option<Instant>,
     bucket_started: Instant,
     max_source_id: Option<u64>,
     seen_source_wire: DeliveryWindow,
     seen_repair_wire: SeenRepairWindow,
     pending_audit: VecDeque<(u64, Instant)>,
+    curr_wire_miss_streak: u8,
 }
 
 impl RxLossTracker {
@@ -218,24 +329,34 @@ impl RxLossTracker {
         Self {
             prev: LossBucket::default(),
             curr: LossBucket::default(),
+            prev_started: None,
             bucket_started: now,
             max_source_id: None,
             seen_source_wire: DeliveryWindow::new(),
             seen_repair_wire: SeenRepairWindow::new(),
             pending_audit: VecDeque::new(),
+            curr_wire_miss_streak: 0,
         }
     }
 
-    fn rotate_and_audit(&mut self, now: Instant, delivered: &DeliveryWindow) {
+    fn rotate_and_audit(
+        &mut self,
+        now: Instant,
+        delivered: &DeliveryWindow,
+        audit_lifetime: Duration,
+    ) {
         if now > self.bucket_started {
             let elapsed = now.saturating_duration_since(self.bucket_started);
             if elapsed >= RX_LOSS_BUCKET * 2 {
                 self.prev = LossBucket::default();
                 self.curr = LossBucket::default();
+                self.prev_started = None;
                 self.bucket_started = now;
+                self.curr_wire_miss_streak = 0;
             } else if elapsed >= RX_LOSS_BUCKET {
                 self.prev = self.curr;
                 self.curr = LossBucket::default();
+                self.prev_started = Some(self.bucket_started);
                 self.bucket_started += RX_LOSS_BUCKET;
             }
         }
@@ -243,7 +364,7 @@ impl RxLossTracker {
             .max_source_id
             .map(|h| h.saturating_sub((codec::RECEIVE_WINDOW - 1) as u64));
         while let Some(&(id, at)) = self.pending_audit.front() {
-            let expired = at + codec::RECOVERY_LIFETIME <= now;
+            let expired = at + audit_lifetime <= now;
             let evicted = evict_before.is_some_and(|min_id| id < min_id);
             if !expired && !evicted {
                 break;
@@ -252,6 +373,15 @@ impl RxLossTracker {
             self.curr.audited_sources += 1;
             if !delivered.contains(id) {
                 self.curr.missed_sources += 1;
+            }
+            // Measure consecutive raw wire erasures after reordering grace so
+            // out-of-order arrivals never fabricate fake burst lengths.
+            if !self.seen_source_wire.contains(id) {
+                self.curr_wire_miss_streak = self.curr_wire_miss_streak.saturating_add(1);
+                self.curr.max_burst_loss =
+                    self.curr.max_burst_loss.max(self.curr_wire_miss_streak);
+            } else {
+                self.curr_wire_miss_streak = 0;
             }
         }
     }
@@ -287,6 +417,27 @@ impl RxLossTracker {
         }
     }
 
+    fn on_source_sized(
+        &mut self,
+        id: u64,
+        wire_bytes: u64,
+        now: Instant,
+        delivered: &DeliveryWindow,
+        audit_lifetime: Duration,
+        skip_wire_count: bool,
+    ) {
+        self.rotate_and_audit(now, delivered, audit_lifetime);
+        if skip_wire_count {
+            return;
+        }
+        self.advance_source(id, now);
+        if self.seen_source_wire.insert(id) {
+            self.curr.received_wire += 1;
+            self.curr.rx_bytes = self.curr.rx_bytes.saturating_add(wire_bytes);
+        }
+    }
+
+    #[cfg(test)]
     fn on_source(
         &mut self,
         id: u64,
@@ -294,18 +445,26 @@ impl RxLossTracker {
         delivered: &DeliveryWindow,
         skip_wire_count: bool,
     ) {
-        self.rotate_and_audit(now, delivered);
-        if skip_wire_count {
-            return;
-        }
-        self.advance_source(id, now);
-        if self.seen_source_wire.insert(id) {
-            self.curr.received_wire += 1;
-        }
+        self.on_source_sized(
+            id,
+            0,
+            now,
+            delivered,
+            codec::RECOVERY_LIFETIME,
+            skip_wire_count,
+        );
     }
 
-    fn on_repair(&mut self, last_source_id: u64, repair_id: u32, now: Instant, delivered: &DeliveryWindow) {
-        self.rotate_and_audit(now, delivered);
+    fn on_repair_sized(
+        &mut self,
+        last_source_id: u64,
+        repair_id: u32,
+        wire_bytes: u64,
+        now: Instant,
+        delivered: &DeliveryWindow,
+        audit_lifetime: Duration,
+    ) {
+        self.rotate_and_audit(now, delivered, audit_lifetime);
         self.advance_source(last_source_id, now);
         let prev = self.seen_repair_wire.highest;
         if self.seen_repair_wire.insert(repair_id) {
@@ -322,26 +481,98 @@ impl RxLossTracker {
                     self.curr.received_wire += 1;
                 }
             }
+            self.curr.rx_bytes = self.curr.rx_bytes.saturating_add(wire_bytes);
         }
     }
 
-    fn snapshot(&mut self, now: Instant, delivered: &DeliveryWindow) -> Option<(u8, u8)> {
-        self.rotate_and_audit(now, delivered);
-        let total_expected = self.prev.expected_wire + self.curr.expected_wire;
+    #[cfg(test)]
+    fn on_repair(
+        &mut self,
+        last_source_id: u64,
+        repair_id: u32,
+        now: Instant,
+        delivered: &DeliveryWindow,
+    ) {
+        self.on_repair_sized(
+            last_source_id,
+            repair_id,
+            0,
+            now,
+            delivered,
+            codec::RECOVERY_LIFETIME,
+        );
+    }
+
+    fn snapshot_v2(
+        &mut self,
+        now: Instant,
+        delivered: &DeliveryWindow,
+        audit_lifetime: Duration,
+        owd_queue_ms: u16,
+    ) -> Option<RemoteFeedback> {
+        self.rotate_and_audit(now, delivered, audit_lifetime);
+        let curr_span_ms = now
+            .saturating_duration_since(self.bucket_started)
+            .as_millis() as u64;
+        let use_fresh_curr = self.curr.expected_wire >= 48 && curr_span_ms >= 400;
+        let (total_expected, total_received, total_bytes, span_ms) = if use_fresh_curr {
+            (
+                self.curr.expected_wire,
+                self.curr.received_wire,
+                self.curr.rx_bytes,
+                curr_span_ms.max(100),
+            )
+        } else {
+            let span_start = self.prev_started.unwrap_or(self.bucket_started);
+            (
+                self.prev.expected_wire + self.curr.expected_wire,
+                self.prev.received_wire + self.curr.received_wire,
+                self.prev.rx_bytes.saturating_add(self.curr.rx_bytes),
+                now.saturating_duration_since(span_start)
+                    .as_millis()
+                    .max(100) as u64,
+            )
+        };
         if total_expected < 8 {
             return None;
         }
-        let total_received = self.prev.received_wire + self.curr.received_wire;
-        let wire_loss_pct = ((total_expected.saturating_sub(total_received)) * 100 / total_expected)
+        let wire_loss_pct = ((total_expected.saturating_sub(total_received)) * 100
+            / total_expected)
             .min(100) as u8;
-        let total_audited = self.prev.audited_sources + self.curr.audited_sources;
-        let total_missed = self.prev.missed_sources + self.curr.missed_sources;
+        let (total_audited, total_missed) = if use_fresh_curr && self.curr.audited_sources >= 32 {
+            (self.curr.audited_sources, self.curr.missed_sources)
+        } else {
+            (
+                self.prev.audited_sources + self.curr.audited_sources,
+                self.prev.missed_sources + self.curr.missed_sources,
+            )
+        };
         let residual_loss_pct = if total_audited >= 4 {
             (total_missed * 100 / total_audited).min(100) as u8
         } else {
             0
         };
-        Some((wire_loss_pct, residual_loss_pct))
+        let max_burst_loss = if use_fresh_curr {
+            self.curr.max_burst_loss
+        } else {
+            self.prev.max_burst_loss.max(self.curr.max_burst_loss)
+        };
+        let bytes_per_sec = total_bytes.saturating_mul(1000) / span_ms;
+        let rx_rate_8k = (bytes_per_sec / 8192).min(u16::MAX as u64) as u16;
+        Some(RemoteFeedback {
+            wire_loss_pct,
+            residual_loss_pct,
+            max_burst_loss,
+            owd_queue_ms,
+            rx_rate_8k,
+            has_v2: true,
+        })
+    }
+
+    #[cfg(test)]
+    fn snapshot(&mut self, now: Instant, delivered: &DeliveryWindow) -> Option<(u8, u8)> {
+        self.snapshot_v2(now, delivered, codec::RECOVERY_LIFETIME, 0)
+            .map(|fb| (fb.wire_loss_pct, fb.residual_loss_pct))
     }
 }
 
@@ -355,6 +586,9 @@ struct NackTracker {
     highest_seen: Option<u64>,
     missing: BTreeMap<u64, MissingEntry>,
     recently_nacked: DeliveryWindow,
+    nacked_first_seen: BTreeMap<u64, Instant>,
+    reord_cushion_ms: u32,
+    last_reord_decay: Option<Instant>,
     last_emit_at: Option<Instant>,
 }
 
@@ -364,7 +598,37 @@ impl NackTracker {
             highest_seen: None,
             missing: BTreeMap::new(),
             recently_nacked: DeliveryWindow::new(),
+            nacked_first_seen: BTreeMap::new(),
+            reord_cushion_ms: 0,
+            last_reord_decay: None,
             last_emit_at: None,
+        }
+    }
+
+    /// RACK-style spurious-NACK detector: when an original 0x40 source arrives
+    /// after its ID was already NACKed, the link is reordering packets beyond
+    /// `initial_delay`. Widen `reord_cushion_ms` to stop firing spurious NACKs.
+    fn note_spurious_reordering(&mut self, id: u64, now: Instant) {
+        let extra_ms = self
+            .nacked_first_seen
+            .remove(&id)
+            .map(|seen| now.saturating_duration_since(seen).as_millis() as u32)
+            .unwrap_or(40);
+        self.reord_cushion_ms = self
+            .reord_cushion_ms
+            .max(extra_ms.clamp(25, 250))
+            .min(250);
+        self.last_reord_decay = Some(now);
+    }
+
+    fn decay_reordering_cushion(&mut self, now: Instant) {
+        if self.reord_cushion_ms == 0 {
+            return;
+        }
+        let last = self.last_reord_decay.get_or_insert(now);
+        if now.saturating_duration_since(*last) >= Duration::from_secs(2) {
+            self.reord_cushion_ms = self.reord_cushion_ms.saturating_sub(15);
+            *last = now;
         }
     }
 
@@ -378,17 +642,20 @@ impl NackTracker {
         if delivered.contains(id) || self.missing.contains_key(&id) {
             return;
         }
+        self.decay_reordering_cushion(now);
         while self.missing.len() >= NACK_TRACK_LIMIT {
             let Some(&oldest) = self.missing.keys().next() else {
                 break;
             };
             self.missing.remove(&oldest);
         }
+        let delay = timings.initial_delay + Duration::from_millis(self.reord_cushion_ms as u64);
+        let max_age = timings.max_age + Duration::from_millis(self.reord_cushion_ms as u64);
         self.missing.insert(
             id,
             MissingEntry {
-                expires_at: now + timings.max_age,
-                next_nack_at: now + timings.initial_delay,
+                expires_at: now + max_age,
+                next_nack_at: now + delay,
                 rounds: 0,
             },
         );
@@ -493,6 +760,12 @@ impl NackTracker {
                 let id = due_ids[idx];
                 bitmap |= 1u64 << (id - base_id);
                 self.recently_nacked.insert(id);
+                if self.nacked_first_seen.len() >= NACK_TRACK_LIMIT {
+                    if let Some(&oldest) = self.nacked_first_seen.keys().next() {
+                        self.nacked_first_seen.remove(&oldest);
+                    }
+                }
+                self.nacked_first_seen.entry(id).or_insert(now);
                 if let Some(entry) = self.missing.get_mut(&id) {
                     entry.rounds += 1;
                     if entry.rounds >= NACK_MAX_ROUNDS {
@@ -519,6 +792,7 @@ struct Rx {
     early: VecDeque<(Instant, ZCPacket)>,
     loss_tracker: RxLossTracker,
     nack_tracker: NackTracker,
+    owd_tracker: OwdTracker,
 }
 
 impl Rx {
@@ -529,6 +803,7 @@ impl Rx {
             early: VecDeque::new(),
             loss_tracker: RxLossTracker::new(Instant::now()),
             nack_tracker: NackTracker::new(),
+            owd_tracker: OwdTracker::new(),
         }
     }
 }
@@ -539,12 +814,14 @@ struct State {
     encode_kcp: bool,
     encode_quic: bool,
     harq_enabled: bool,
+    v2_enabled: bool,
     harq_timings: HarqTimings,
     baseline_rtt_ms: u32,
     latest_rtt_ms: u32,
     feedback_headroom_pct: u32,
     last_feedback_at: Option<Instant>,
     last_data_at: Option<Instant>,
+    last_nack_rx_at: Option<Instant>,
     prev_feedback: Option<(u8, u8, u32)>,
     backfire_streak: u8,
     guard_clear_streak: u8,
@@ -593,8 +870,11 @@ pub(crate) struct PeerConnFec {
     srtt_ms: AtomicU32,
     rttvar_ms: AtomicU32,
     tx_pps: AtomicU32,
+    max_burst_loss: AtomicU32,
     feedback_enabled: AtomicBool,
     harq_enabled: AtomicBool,
+    v2_enabled: AtomicBool,
+    confirmed_clean: AtomicBool,
     congestion_guarded: AtomicBool,
 }
 
@@ -613,6 +893,7 @@ impl PeerConnFec {
             FEATURE.to_owned(),
             FEEDBACK_FEATURE.to_owned(),
             HARQ_FEATURE.to_owned(),
+            V2_FEATURE.to_owned(),
         ];
         for (enabled, feature) in [
             (flags.enable_udp_fec, ENABLED_FEATURE),
@@ -632,12 +913,14 @@ impl PeerConnFec {
                 encode_kcp: flags.enable_udp_fec_kcp,
                 encode_quic: flags.enable_udp_fec_quic,
                 harq_enabled: false,
+                v2_enabled: false,
                 harq_timings: harq_timings(0, 0),
                 baseline_rtt_ms: 0,
                 latest_rtt_ms: 0,
                 feedback_headroom_pct: 0,
                 last_feedback_at: None,
                 last_data_at: None,
+                last_nack_rx_at: None,
                 prev_feedback: None,
                 backfire_streak: 0,
                 guard_clear_streak: 0,
@@ -653,8 +936,11 @@ impl PeerConnFec {
             srtt_ms: AtomicU32::new(0),
             rttvar_ms: AtomicU32::new(0),
             tx_pps: AtomicU32::new(0),
+            max_burst_loss: AtomicU32::new(0),
             feedback_enabled: AtomicBool::new(false),
             harq_enabled: AtomicBool::new(false),
+            v2_enabled: AtomicBool::new(false),
+            confirmed_clean: AtomicBool::new(false),
             congestion_guarded: AtomicBool::new(false),
         }
     }
@@ -693,6 +979,27 @@ impl PeerConnFec {
         self.harq_enabled.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn v2_enabled(&self) -> bool {
+        self.v2_enabled.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn confirmed_clean(&self) -> bool {
+        self.confirmed_clean.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn max_burst_loss(&self) -> u8 {
+        self.max_burst_loss.load(Ordering::Relaxed).min(u8::MAX as u32) as u8
+    }
+
+    pub(super) fn source_lifetime(&self) -> Duration {
+        let srtt_ms = self.srtt_ms.load(Ordering::Relaxed);
+        if srtt_ms == 0 {
+            Duration::from_millis(160)
+        } else {
+            Duration::from_millis((srtt_ms.saturating_mul(2)).clamp(160, 600) as u64)
+        }
+    }
+
     pub(crate) fn update_rtt_estimate(
         &self,
         srtt_us: u32,
@@ -704,10 +1011,25 @@ impl PeerConnFec {
         let rttvar_ms = (rttvar_us / 1000).min(1000);
         self.srtt_ms.store(srtt_ms, Ordering::Relaxed);
         self.rttvar_ms.store(rttvar_ms, Ordering::Relaxed);
+        let recovery_ms = (srtt_ms.saturating_mul(3)).clamp(400, 1200);
         let mut state = self.state.lock();
         state.harq_timings = harq_timings(srtt_ms, rttvar_ms);
         state.baseline_rtt_ms = baseline_us / 1000;
         state.latest_rtt_ms = latest_rtt_us / 1000;
+        if let Some(rx) = state.rx.as_mut() {
+            rx.decoder
+                .set_recovery_lifetime(Duration::from_millis(recovery_ms as u64));
+        }
+    }
+
+    pub(crate) fn record_ping_owd(&self, tx_ts_ms: u32, rx_now_ms: u32, now: Instant) {
+        let mut state = self.state.lock();
+        if state.phase != Phase::Active {
+            return;
+        }
+        if let Some(rx) = state.rx.as_mut() {
+            rx.owd_tracker.record(tx_ts_ms, rx_now_ms, now);
+        }
     }
 
     pub(super) fn set_tx_pps(&self, pps: u32) {
@@ -749,25 +1071,53 @@ impl PeerConnFec {
         rx.nack_tracker.take_due_nacks(now, reverse_loss, timings)
     }
 
-    pub(crate) fn rx_feedback_snapshot(&self, now: Instant) -> Option<(u8, u8)> {
+    pub(crate) fn rx_feedback_snapshot_v2(&self, now: Instant) -> Option<RemoteFeedback> {
         let mut state = self.state.lock();
         if state.phase != Phase::Active {
             return None;
         }
         let rx = state.rx.as_mut()?;
-        rx.loss_tracker.snapshot(now, &rx.delivered)
+        let audit_lifetime = rx.decoder.recovery_lifetime();
+        let owd_q = rx.owd_tracker.latest_queue_ms();
+        rx.loss_tracker
+            .snapshot_v2(now, &rx.delivered, audit_lifetime, owd_q)
     }
 
+    pub(crate) fn rx_feedback_snapshot(&self, now: Instant) -> Option<(u8, u8)> {
+        self.rx_feedback_snapshot_v2(now)
+            .map(|fb| (fb.wire_loss_pct, fb.residual_loss_pct))
+    }
+
+    #[cfg(test)]
     pub(crate) fn apply_remote_feedback(
         &self,
         wire_loss_pct: u8,
         residual_loss_pct: u8,
         now: Instant,
     ) {
+        self.apply_remote_feedback_v2(RemoteFeedback::v1(wire_loss_pct, residual_loss_pct), now);
+    }
+
+    pub(crate) fn apply_remote_feedback_v2(&self, fb: RemoteFeedback, now: Instant) {
+        let wire_loss_pct = fb.wire_loss_pct;
+        let residual_loss_pct = fb.residual_loss_pct;
         let mut state = self.state.lock();
         if state.phase != Phase::Active {
             return;
         }
+        if fb.has_v2 {
+            self.max_burst_loss
+                .store(fb.max_burst_loss as u32, Ordering::Relaxed);
+        }
+        let recent_nack = state
+            .last_nack_rx_at
+            .is_some_and(|at| now.saturating_duration_since(at) <= CLEAN_NACK_QUIET_WINDOW);
+        let clean = state.harq_enabled
+            && self.feedback_enabled.load(Ordering::Relaxed)
+            && wire_loss_pct == 0
+            && residual_loss_pct == 0
+            && !recent_nack;
+        self.confirmed_clean.store(clean, Ordering::Relaxed);
         let tx_pps = self.tx_pps.load(Ordering::Relaxed);
         let queue_delay_ms = state.latest_rtt_ms.saturating_sub(state.baseline_rtt_ms);
         let bulk_tx = tx_pps >= 100;
@@ -850,6 +1200,9 @@ impl PeerConnFec {
             return;
         }
         drop(state);
+        if ping_loss_pct > 0 {
+            self.confirmed_clean.store(false, Ordering::Relaxed);
+        }
         self.loss_rate_pct
             .store(ping_loss_pct.min(100), Ordering::Relaxed);
     }
@@ -886,12 +1239,18 @@ impl PeerConnFec {
             let harq = features.iter().any(|feature| feature == HARQ_FEATURE);
             state.harq_enabled = harq;
             self.harq_enabled.store(harq, Ordering::Relaxed);
+            let v2 = harq && feedback && features.iter().any(|feature| feature == V2_FEATURE);
+            state.v2_enabled = v2;
+            self.v2_enabled.store(v2, Ordering::Relaxed);
         } else {
             state.phase = Phase::Disabled;
             state.rx = None;
             state.harq_enabled = false;
+            state.v2_enabled = false;
             self.feedback_enabled.store(false, Ordering::Relaxed);
             self.harq_enabled.store(false, Ordering::Relaxed);
+            self.v2_enabled.store(false, Ordering::Relaxed);
+            self.confirmed_clean.store(false, Ordering::Relaxed);
         }
         drop(state);
         self.writer_wake.notify_one();
@@ -998,10 +1357,12 @@ impl PeerConnFec {
         let kind = wire::classify(&packet);
         if kind == wire::FrameKind::Invalid
             || (kind == wire::FrameKind::Nack && !state.harq_enabled)
+            || (kind == wire::FrameKind::RetxSource && !state.v2_enabled)
         {
             state.stats.invalid_packets += 1;
             return None;
         }
+        let wake_clean_on_nack = kind == wire::FrameKind::Nack && state.phase == Phase::Active;
         let result = match state.phase {
             Phase::Active => Self::decode(&mut state, packet, now),
             Phase::Waiting => {
@@ -1020,6 +1381,13 @@ impl PeerConnFec {
             Phase::Disabled | Phase::Closed => None,
         };
         drop(state);
+        if wake_clean_on_nack {
+            // Sudden drop on a previously confirmed-clean link: wake proactive FEC in 1 RTT.
+            self.confirmed_clean.store(false, Ordering::Relaxed);
+            let _ = self
+                .loss_rate_pct
+                .compare_exchange(0, 5, Ordering::Relaxed, Ordering::Relaxed);
+        }
         self.writer_wake.notify_one();
         result
     }
@@ -1034,31 +1402,51 @@ impl PeerConnFec {
                 state.stats.invalid_packets += 1;
                 return None;
             };
+            state.last_nack_rx_at = Some(now);
             if state.incoming_nacks.len() < INCOMING_NACK_LIMIT {
                 state.incoming_nacks.push_back((base_id, bitmap));
             }
             return None;
         }
         let harq_enabled = state.harq_enabled;
+        let v2_enabled = state.v2_enabled;
         let timings = state.harq_timings;
         let rx = state.rx.as_mut()?;
         rx.decoder.expire(now);
         rx.nack_tracker.expire(now);
-        if kind == wire::FrameKind::Source {
-            let Some((id, peer)) = wire::parse_source(&packet, MAX_SYMBOL_SIZE) else {
+        let audit_lifetime = rx.decoder.recovery_lifetime();
+        if kind == wire::FrameKind::Source || kind == wire::FrameKind::RetxSource {
+            let is_retx = kind == wire::FrameKind::RetxSource;
+            let parsed = if is_retx {
+                wire::parse_retx_source(&packet, MAX_SYMBOL_SIZE)
+            } else {
+                wire::parse_source(&packet, MAX_SYMBOL_SIZE)
+            };
+            let Some((id, peer)) = parsed else {
                 state.stats.invalid_packets += 1;
                 return None;
             };
+            let wire_bytes = packet.tunnel_payload().len() as u64;
             state.stats.rx_sources += 1;
             state.last_data_at = Some(now);
             if let Some(metrics) = &state.metrics {
                 metrics.rx_sources.inc();
-                metrics
-                    .rx_source_bytes
-                    .add(packet.tunnel_payload().len() as u64);
+                metrics.rx_source_bytes.add(wire_bytes);
             }
             let was_nacked = harq_enabled && rx.nack_tracker.was_nacked(id);
-            rx.loss_tracker.on_source(id, now, &rx.delivered, was_nacked);
+            if v2_enabled && !is_retx && was_nacked {
+                // Original packet arrived after we already sent a NACK: proven reordering!
+                rx.nack_tracker.note_spurious_reordering(id, now);
+            }
+            let skip_wire_count = if v2_enabled { is_retx } else { was_nacked };
+            rx.loss_tracker.on_source_sized(
+                id,
+                wire_bytes,
+                now,
+                &rx.delivered,
+                audit_lifetime,
+                skip_wire_count,
+            );
             rx.decoder.source(id, peer, now);
             let is_new = rx.delivered.insert(id);
             if harq_enabled {
@@ -1078,15 +1466,21 @@ impl PeerConnFec {
                 state.stats.invalid_packets += 1;
                 return None;
             };
+            let wire_bytes = packet.tunnel_payload().len() as u64;
             state.stats.rx_repairs += 1;
             if let Some(metrics) = &state.metrics {
                 metrics.rx_repairs.inc();
-                metrics
-                    .rx_repair_bytes
-                    .add(packet.tunnel_payload().len() as u64);
+                metrics.rx_repair_bytes.add(wire_bytes);
             }
             let last = first + (count - 1) as u64;
-            rx.loss_tracker.on_repair(last, repair, now, &rx.delivered);
+            rx.loss_tracker.on_repair_sized(
+                last,
+                repair,
+                wire_bytes,
+                now,
+                &rx.delivered,
+                audit_lifetime,
+            );
             rx.decoder.repair(first, count, repair, symbol, now);
             if harq_enabled {
                 rx.nack_tracker

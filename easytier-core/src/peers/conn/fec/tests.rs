@@ -667,8 +667,8 @@ fn closed_loop_feedback_adjusts_headroom_and_falls_back_when_idle() {
     // Fresh feedback suppresses stale ping loss updates.
     fec.set_ping_loss_rate_pct(80, t0 + Duration::from_secs(3));
     assert_eq!(fec.loss_rate_pct(), 32);
-    // After 6s idle fallback window, ping loss resumes control.
-    fec.set_ping_loss_rate_pct(12, t0 + Duration::from_secs(8));
+    // After 15s idle fallback window, ping loss resumes control.
+    fec.set_ping_loss_rate_pct(12, t0 + Duration::from_secs(17));
     assert_eq!(fec.loss_rate_pct(), 12);
 }
 
@@ -914,4 +914,148 @@ fn self_congestion_guard_distinguishes_bottleneck_bloat_from_exogenous_loss() {
     assert_eq!(fec.loss_rate_pct(), 32);
     fec.apply_remote_feedback(6, 0, t0 + Duration::from_secs(7));
     assert!(!fec.congestion_guarded());
+}
+
+#[test]
+fn rx_loss_tracker_uses_fresh_bulk_bucket_without_stale_pre_probe_smearing() {
+    use super::{DeliveryWindow, RxLossTracker};
+    let t0 = Instant::now();
+    let mut delivered = DeliveryWindow::new();
+    let mut tracker = RxLossTracker::new(t0);
+
+    // Pre-probe bucket (t0..t0+1s): 200 bulk packets with 40% loss.
+    for id in 0..200u64 {
+        if id % 5 >= 2 {
+            delivered.insert(id);
+            tracker.on_source_sized(id, 1300, t0 + Duration::from_millis(500), &delivered, codec::RECOVERY_LIFETIME, false);
+        }
+    }
+    let pre = tracker
+        .snapshot_v2(t0 + Duration::from_millis(900), &delivered, codec::RECOVERY_LIFETIME, 0)
+        .unwrap();
+    assert!((39..=40).contains(&pre.wire_loss_pct));
+
+    // Post-probe fresh bucket (t0+1.0s..t0+1.6s): 100 bulk packets with 10% loss.
+    for id in 200..300u64 {
+        if id % 10 != 0 {
+            delivered.insert(id);
+            tracker.on_source_sized(id, 1300, t0 + Duration::from_millis(1500), &delivered, codec::RECOVERY_LIFETIME, false);
+        }
+    }
+    let post = tracker
+        .snapshot_v2(t0 + Duration::from_millis(1600), &delivered, codec::RECOVERY_LIFETIME, 0)
+        .unwrap();
+    assert!((9..=11).contains(&post.wire_loss_pct));
+}
+
+#[test]
+fn v2_reordering_never_fabricates_wire_loss_and_widens_nack_cushion() {
+    let fec = PeerConnFec::new(
+        &Flags {
+            enable_udp_fec: true,
+            ..Default::default()
+        },
+        None,
+    );
+    fec.set_remote_features(&[
+        FEATURE.to_owned(),
+        super::FEEDBACK_FEATURE.to_owned(),
+        super::HARQ_FEATURE.to_owned(),
+        super::V2_FEATURE.to_owned(),
+    ]);
+    assert!(fec.v2_enabled());
+
+    let t0 = Instant::now();
+    // Arrive IDs 0..=15 with ID 5 delayed past initial NACK delay (pure reordering, 0% drop).
+    for id in 0..=15u64 {
+        if id == 5 {
+            continue;
+        }
+        let pkt = wire::wrap_source(id, &source(id as u8, 64));
+        assert!(fec.receive(pkt, t0).is_some());
+    }
+    // Receiver NACKs ID 5 after initial_delay.
+    let nacks = fec.take_due_nacks(t0 + super::harq_timings(0, 0).initial_delay + Duration::from_millis(10));
+    assert!(!nacks.is_empty());
+
+    // Now the delayed ORIGINAL 0x40 ID 5 arrives: must still be counted on wire (0% loss!)
+    // and trigger RACK-style reordering cushion widening.
+    let delayed = wire::wrap_source(5, &source(5, 64));
+    assert!(fec.receive(delayed, t0 + Duration::from_millis(180)).is_some());
+
+    // A HARQ 0x41 retransmit for ID 5 must NOT double-count wire receipts.
+    let retx = wire::wrap_retx_source_bytes(5, source(5, 64).tunnel_payload());
+    assert!(fec.receive(retx, t0 + Duration::from_millis(200)).is_none());
+
+    let fb = fec
+        .rx_feedback_snapshot_v2(t0 + Duration::from_millis(650))
+        .unwrap();
+    assert_eq!(fb.wire_loss_pct, 0);
+    assert_eq!(fb.residual_loss_pct, 0);
+    assert_eq!(fb.max_burst_loss, 0);
+    assert!(fec.state.lock().rx.as_ref().unwrap().nack_tracker.reord_cushion_ms >= 25);
+}
+
+#[test]
+fn v2_owd_tracker_is_offset_free_and_tracks_forward_queue() {
+    let mut owd = super::OwdTracker::new();
+    let t0 = Instant::now();
+    // Arbitrary huge clock skew between sender and receiver (~1000s offset)
+    let base_rx = 900_000_000u32;
+    let base_tx = 123_456u32;
+    assert_eq!(owd.record(base_tx, base_rx, t0), 0);
+    // 45ms forward standing queue develops
+    assert_eq!(owd.record(base_tx + 1000, base_rx + 1045, t0 + Duration::from_secs(1)), 45);
+    // Queue drains back to baseline
+    assert_eq!(owd.record(base_tx + 2000, base_rx + 2000, t0 + Duration::from_secs(2)), 0);
+}
+
+#[test]
+fn clean_link_drops_proactive_fec_to_zero_and_wakes_on_nack() {
+    let fec = PeerConnFec::new(
+        &Flags {
+            enable_udp_fec: true,
+            ..Default::default()
+        },
+        None,
+    );
+    fec.set_remote_features(&[
+        FEATURE.to_owned(),
+        super::FEEDBACK_FEATURE.to_owned(),
+        super::HARQ_FEATURE.to_owned(),
+        super::V2_FEATURE.to_owned(),
+    ]);
+    let t0 = Instant::now();
+    assert!(!fec.confirmed_clean());
+    fec.apply_remote_feedback_v2(
+        super::RemoteFeedback {
+            wire_loss_pct: 0,
+            residual_loss_pct: 0,
+            max_burst_loss: 0,
+            owd_queue_ms: 0,
+            rx_rate_8k: 100,
+            has_v2: true,
+        },
+        t0,
+    );
+    assert!(fec.confirmed_clean());
+
+    let mut tx = super::send::Tx::new(1400);
+    tx.set_harq_enabled(true);
+    tx.set_v2_enabled(true);
+    tx.set_confirmed_clean(true);
+    tx.set_loss_rate_pct(0);
+    for i in 0..10u8 {
+        let pkt = source(i, 128);
+        let (id, _) = tx.prepare(&pkt).unwrap();
+        tx.accepted(id, pkt.tunnel_payload(), t0);
+    }
+    assert!(!tx.repairs_due(t0 + Duration::from_millis(50)));
+    assert!(tx.take_repairs(t0 + Duration::from_millis(50)).is_empty());
+
+    // Incoming NACK wakes clean state immediately in 1 RTT.
+    let nack = wire::wrap_nack(0, 1);
+    let _ = fec.receive(nack, t0 + Duration::from_millis(100));
+    assert!(!fec.confirmed_clean());
+    assert!(fec.loss_rate_pct() >= 5);
 }

@@ -13,11 +13,20 @@ use tokio::{
     task::JoinSet,
 };
 
+use std::sync::LazyLock;
+
 use crate::{
     config::PeerId,
     foundation::time::{Instant, Interval, interval, timeout},
     packet::{PacketType, ZCPacket},
-    peers::{conn::{fec::PeerConnFec, peer_conn_liveness::PeerConnLiveness}, context::ArcPeerContext, error::Error},
+    peers::{
+        conn::{
+            fec::{PeerConnFec, RemoteFeedback},
+            peer_conn_liveness::PeerConnLiveness,
+        },
+        context::ArcPeerContext,
+        error::Error,
+    },
     tunnel::{
         mpsc::MpscTunnelSender,
         stats::{Throughput, WindowLatency},
@@ -26,15 +35,38 @@ use crate::{
 
 #[derive(Debug)]
 enum PingResponse {
-    Pong(u128, Option<(u8, u8)>),
+    Pong(u128, Option<RemoteFeedback>),
     LivenessEcho,
 }
 
 pub(super) const FEC_FEEDBACK_MAGIC: [u8; 2] = [0xFE, 0xC1];
+pub(super) const FEC_FEEDBACK_V2_MAGIC: [u8; 2] = [0xFE, 0xC2];
 
-fn parse_pong_feedback(payload: &[u8]) -> Option<(u8, u8)> {
-    if payload.len() >= 8 && payload[4..6] == FEC_FEEDBACK_MAGIC && payload[6] <= 100 {
-        Some((payload[6], payload[7].min(100)))
+pub(super) fn monotonic_ms_now() -> u32 {
+    static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
+    EPOCH.elapsed().as_millis() as u32
+}
+
+pub(super) fn parse_ping_tx_ts_ms(payload: &[u8]) -> Option<u32> {
+    if payload.len() >= 10 && payload[4..6] == FEC_FEEDBACK_V2_MAGIC {
+        Some(u32::from_le_bytes(payload[6..10].try_into().ok()?))
+    } else {
+        None
+    }
+}
+
+fn parse_pong_feedback(payload: &[u8]) -> Option<RemoteFeedback> {
+    if payload.len() >= 13 && payload[4..6] == FEC_FEEDBACK_V2_MAGIC && payload[6] <= 100 {
+        Some(RemoteFeedback {
+            wire_loss_pct: payload[6],
+            residual_loss_pct: payload[7].min(100),
+            max_burst_loss: payload[8],
+            owd_queue_ms: u16::from_le_bytes([payload[9], payload[10]]),
+            rx_rate_8k: u16::from_le_bytes([payload[11], payload[12]]),
+            has_v2: true,
+        })
+    } else if payload.len() >= 8 && payload[4..6] == FEC_FEEDBACK_MAGIC && payload[6] <= 100 {
+        Some(RemoteFeedback::v1(payload[6], payload[7].min(100)))
     } else {
         None
     }
@@ -310,8 +342,21 @@ impl PeerConnPinger {
         }
     }
 
-    fn new_ping_packet(my_node_id: PeerId, peer_id: PeerId, seq: u32) -> ZCPacket {
-        let mut packet = ZCPacket::new_with_payload(&seq.to_le_bytes());
+    fn new_ping_packet(
+        my_node_id: PeerId,
+        peer_id: PeerId,
+        seq: u32,
+        include_v2_ts: bool,
+    ) -> ZCPacket {
+        let mut packet = if include_v2_ts {
+            let mut buf = [0u8; 10];
+            buf[..4].copy_from_slice(&seq.to_le_bytes());
+            buf[4..6].copy_from_slice(&FEC_FEEDBACK_V2_MAGIC);
+            buf[6..10].copy_from_slice(&monotonic_ms_now().to_le_bytes());
+            ZCPacket::new_with_payload(&buf)
+        } else {
+            ZCPacket::new_with_payload(&seq.to_le_bytes())
+        };
         packet.fill_peer_manager_hdr(my_node_id, peer_id, PacketType::Ping as u8);
         packet
     }
@@ -323,8 +368,9 @@ impl PeerConnPinger {
         liveness_token: Option<u8>,
     ) -> Result<PingResponse, Error> {
         let now = Instant::now();
+        let include_v2_ts = self.fec.as_ref().is_some_and(|fec| fec.v2_enabled());
         // should add seq here. so latency can be calculated more accurately
-        let req = Self::new_ping_packet(self.my_peer_id, self.peer_id, seq);
+        let req = Self::new_ping_packet(self.my_peer_id, self.peer_id, seq, include_v2_ts);
         let req_len = req.buf_len() as u64;
         self.sink.send(req).await?;
         self.context.record_control_tx(&self.network_name, req_len);
@@ -466,8 +512,8 @@ impl PeerConnPinger {
 
             if let Some(fec) = &self.fec {
                 let now = Instant::now();
-                if let Ok(PingResponse::Pong(_, Some((wire_loss, residual_loss)))) = &ret {
-                    fec.apply_remote_feedback(*wire_loss, *residual_loss, now);
+                if let Ok(PingResponse::Pong(_, Some(fb))) = &ret {
+                    fec.apply_remote_feedback_v2(*fb, now);
                 } else {
                     let recent_loss =
                         (fec_loss_window.get_latency_us::<f64>() * 100.0).round() as u32;
@@ -886,12 +932,36 @@ mod tests {
         assert_eq!(parse_pong_feedback(&[1, 2, 3, 4, 0x00, 0x00, 20, 5]), None);
         assert_eq!(
             parse_pong_feedback(&[1, 2, 3, 4, 0xFE, 0xC1, 35, 12]),
-            Some((35, 12))
+            Some(RemoteFeedback::v1(35, 12))
         );
         assert_eq!(
             parse_pong_feedback(&[1, 2, 3, 4, 0xFE, 0xC1, 35, 150]),
-            Some((35, 100))
+            Some(RemoteFeedback::v1(35, 100))
         );
+        let mut v2 = [0u8; 13];
+        v2[..4].copy_from_slice(&7u32.to_le_bytes());
+        v2[4..6].copy_from_slice(&FEC_FEEDBACK_V2_MAGIC);
+        v2[6] = 22;
+        v2[7] = 4;
+        v2[8] = 6;
+        v2[9..11].copy_from_slice(&48u16.to_le_bytes());
+        v2[11..13].copy_from_slice(&320u16.to_le_bytes());
+        assert_eq!(
+            parse_pong_feedback(&v2),
+            Some(RemoteFeedback {
+                wire_loss_pct: 22,
+                residual_loss_pct: 4,
+                max_burst_loss: 6,
+                owd_queue_ms: 48,
+                rx_rate_8k: 320,
+                has_v2: true,
+            })
+        );
+        assert_eq!(parse_ping_tx_ts_ms(&[1, 2, 3, 4]), None);
+        let mut ping_v2 = [0u8; 10];
+        ping_v2[4..6].copy_from_slice(&FEC_FEEDBACK_V2_MAGIC);
+        ping_v2[6..10].copy_from_slice(&123456u32.to_le_bytes());
+        assert_eq!(parse_ping_tx_ts_ms(&ping_v2), Some(123456));
 
         let fec_state = PeerConnFec::new(
             &Flags {

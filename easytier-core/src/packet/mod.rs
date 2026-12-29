@@ -125,6 +125,7 @@ pub const FEC_MAX_OVERHEAD: usize = 14 + 2;
 // at byte 8. Keep these values shared with peers/conn/fec/wire.rs: UDP queue
 // admission must treat FEC frames as lossy data, not as reserved control traffic.
 pub(crate) const FEC_SOURCE_KIND: u8 = 0x40;
+pub(crate) const FEC_RETX_SOURCE_KIND: u8 = 0x41;
 pub(crate) const FEC_REPAIR_KIND: u8 = 0x80;
 pub(crate) const FEC_NACK_KIND: u8 = 0xc0;
 pub(crate) const FEC_KIND_MASK: u8 = 0xc0;

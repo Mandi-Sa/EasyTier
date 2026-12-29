@@ -19,8 +19,9 @@ const RETX_STEP: Duration = Duration::from_millis(12);
 const RETX_QUEUE_LIMIT: usize = 128;
 
 /// Target repair percentage relative to source packets (`20` = 20% = 2 repairs per 10 sources).
-/// At low loss (`<= 5%`), stays at the upstream 20% baseline. Above 5%, scales above
-/// the theoretical erasure limit `p / (1 - p)` with finite-window headroom, capped at 200%.
+/// At low loss (`<= 5%`), stays at the upstream 20% baseline (callers override to `0` on
+/// confirmed-clean HARQ+feedback links, or `10%` for 1-2% loss with HARQ). Above 5%, scales
+/// above the theoretical erasure limit `p / (1 - p)` with finite-window headroom, capped at 200%.
 pub(super) fn adaptive_repair_pct(loss_pct: u32) -> usize {
     if loss_pct <= 5 {
         return 20;
@@ -28,6 +29,26 @@ pub(super) fn adaptive_repair_pct(loss_pct: u32) -> usize {
     let p = (loss_pct as usize).min(65);
     let raw = (p * 150).div_ceil(100 - p) + 20;
     (raw.div_ceil(10) * 10).min(200)
+}
+
+/// Closed-form binomial sparse repair solver: minimal `r in 0..=max_r` such that
+/// `(loss_pct / 100)^(1 + r) <= eps_pm / 1000`. Eliminates arbitrary loss cliffs.
+pub(super) fn sparse_copies_for_target(loss_pct: u32, eps_pm: u32, max_r: usize) -> usize {
+    if max_r == 0 || loss_pct == 0 {
+        return 0;
+    }
+    let p = loss_pct.min(85) as u64;
+    let eps = eps_pm as u64;
+    let mut num = p * 10; // permille for 0 repairs (1 total transmission)
+    let mut den = 1000u64;
+    for r in 0..=max_r {
+        if num <= eps * den / 1000 {
+            return r;
+        }
+        num = num.saturating_mul(p);
+        den = den.saturating_mul(100);
+    }
+    max_r
 }
 
 struct Source {
@@ -55,7 +76,11 @@ pub(super) struct Tx {
     replay: VecDeque<ReplayEntry>,
     pending_retx: VecDeque<PendingRetx>,
     harq_enabled: bool,
+    v2_enabled: bool,
+    confirmed_clean: bool,
     congestion_guarded: bool,
+    max_burst_loss: u8,
+    source_lifetime: Duration,
     harq_timings: super::HarqTimings,
     tx_pps_window_start: Option<Instant>,
     tx_pps_count: u32,
@@ -79,7 +104,11 @@ impl Tx {
             replay: VecDeque::new(),
             pending_retx: VecDeque::new(),
             harq_enabled: false,
+            v2_enabled: false,
+            confirmed_clean: false,
             congestion_guarded: false,
+            max_burst_loss: 0,
+            source_lifetime: SOURCE_LIFETIME,
             harq_timings: super::harq_timings(0, 0),
             tx_pps_window_start: None,
             tx_pps_count: 0,
@@ -110,6 +139,22 @@ impl Tx {
 
     pub fn set_harq_timings(&mut self, timings: super::HarqTimings) {
         self.harq_timings = timings;
+    }
+
+    pub fn set_v2_enabled(&mut self, enabled: bool) {
+        self.v2_enabled = enabled;
+    }
+
+    pub fn set_confirmed_clean(&mut self, clean: bool) {
+        self.confirmed_clean = clean;
+    }
+
+    pub fn set_max_burst_loss(&mut self, burst: u8) {
+        self.max_burst_loss = burst;
+    }
+
+    pub fn set_source_lifetime(&mut self, lifetime: Duration) {
+        self.source_lifetime = lifetime;
     }
 
     pub fn set_congestion_guarded(&mut self, guarded: bool) {
@@ -219,7 +264,11 @@ impl Tx {
             let Ok(idx) = self.replay.binary_search_by_key(&item.id, |entry| entry.id) else {
                 continue;
             };
-            frames.push(wire::wrap_source_bytes(item.id, &self.replay[idx].peer));
+            if self.v2_enabled {
+                frames.push(wire::wrap_retx_source_bytes(item.id, &self.replay[idx].peer));
+            } else {
+                frames.push(wire::wrap_source_bytes(item.id, &self.replay[idx].peer));
+            }
             item.remaining -= 1;
             if item.remaining > 0 {
                 item.next_at = now + RETX_STEP;
@@ -232,7 +281,12 @@ impl Tx {
     fn is_sparse_paced(&self) -> bool {
         self.batch_sources > 0
             && self.batch_sources <= SPARSE_TAIL_MAX_SOURCES
-            && self.loss_rate_pct >= 15
+            && self.loss_rate_pct >= 3
+            && !self.is_zero_redundancy()
+    }
+
+    fn is_zero_redundancy(&self) -> bool {
+        self.confirmed_clean && self.loss_rate_pct == 0 && self.harq_enabled
     }
 
     fn tail_deadline(&self) -> Option<Instant> {
@@ -253,37 +307,35 @@ impl Tx {
 
     fn repair_targets(&self) -> (usize, usize) {
         let n = self.batch_sources;
-        if n == 0 {
+        if n == 0 || self.is_zero_redundancy() {
             return (0, 0);
         }
-        let mut pct = adaptive_repair_pct(self.loss_rate_pct);
+        let mut pct = if self.harq_enabled && (1..=2).contains(&self.loss_rate_pct) {
+            10
+        } else {
+            adaptive_repair_pct(self.loss_rate_pct)
+        };
         if self.congestion_guarded && n > SPARSE_TAIL_MAX_SOURCES {
             pct = pct.min(30);
         }
         let mut early = (n * pct) / 100;
         let mut tail = (n * pct).div_ceil(100);
-        // Protect sparse interactive bursts (Ping/SSH) under heavy loss without
-        // inflating bulk transfer overhead.
-        if n <= SPARSE_TAIL_MAX_SOURCES && self.loss_rate_pct >= 15 {
-            // When HARQ is negotiated, trim 1 proactive copy to save metered
-            // bandwidth since rare tail misses are recovered selectively via NACK.
-            let floor = if self.harq_enabled {
-                if self.loss_rate_pct >= 40 {
-                    4
-                } else if self.loss_rate_pct >= 25 {
-                    3
-                } else {
-                    2
-                }
-            } else if self.loss_rate_pct >= 40 {
-                5
-            } else if self.loss_rate_pct >= 25 {
-                4
+        // Protect sparse interactive bursts (Ping/SSH/RPC) smoothly via closed-form
+        // binomial target failure probability p^(1+r) <= eps without inflating bulk overhead.
+        if n <= SPARSE_TAIL_MAX_SOURCES && self.loss_rate_pct >= 3 {
+            let (eps_pm, max_r) = if self.harq_enabled {
+                (20, 4)
             } else {
-                3
+                (10, 5)
             };
+            let mut floor = sparse_copies_for_target(self.loss_rate_pct, eps_pm, max_r);
+            if self.max_burst_loss >= 3 && self.loss_rate_pct >= 10 {
+                floor = floor.max(2);
+            }
             tail = tail.max(floor);
-            early = early.max(1);
+            if floor >= 2 {
+                early = early.max(1);
+            }
         } else if n < BATCH_SIZE && self.loss_rate_pct >= 15 {
             let p = (self.loss_rate_pct.min(60) as f64) / 100.0;
             let q = 1.0 - p;
@@ -363,6 +415,10 @@ impl Tx {
         {
             self.reset_batch();
         }
+        if self.is_zero_redundancy() {
+            self.reset_batch();
+            return;
+        }
         self.batch_sources += 1;
         if self.batch_started.is_none() {
             self.batch_started = Some(now);
@@ -377,6 +433,9 @@ impl Tx {
     }
 
     pub fn repairs_due(&self, now: Instant) -> bool {
+        if self.is_zero_redundancy() {
+            return false;
+        }
         let (early, _) = self.repair_targets();
         self.batch_sources == BATCH_SIZE
             || early > self.batch_repairs
@@ -451,21 +510,27 @@ impl Tx {
     }
 
     pub fn deadline(&self) -> Option<Instant> {
-        self.tail_deadline()
-            .into_iter()
+        let tail = if self.is_zero_redundancy() {
+            None
+        } else {
+            self.tail_deadline()
+        };
+        let src_life = self.source_lifetime;
+        tail.into_iter()
             .chain(
                 self.sources
                     .front()
-                    .map(|source| source.accepted_at + SOURCE_LIFETIME),
+                    .map(|source| source.accepted_at + src_life),
             )
             .chain(self.pending_retx.iter().map(|entry| entry.next_at))
             .min()
     }
 
     pub fn expiry_deadline(&self) -> Option<Instant> {
+        let src_life = self.source_lifetime;
         self.sources
             .front()
-            .map(|source| source.accepted_at + SOURCE_LIFETIME)
+            .map(|source| source.accepted_at + src_life)
             .into_iter()
             .chain(
                 self.replay
@@ -476,10 +541,11 @@ impl Tx {
     }
 
     pub fn expire(&mut self, now: Instant) {
+        let src_life = self.source_lifetime;
         while self
             .sources
             .front()
-            .is_some_and(|source| source.accepted_at + SOURCE_LIFETIME <= now)
+            .is_some_and(|source| source.accepted_at + src_life <= now)
         {
             self.sources.pop_front();
         }
@@ -739,15 +805,16 @@ mod tests {
         }
         assert!(tx.take_repairs(now + SPARSE_TAIL_STEP * 5).is_empty());
 
-        // Mid-tier loss (25-39%): 1 immediate + 3 paced tail repairs (5 copies total).
+        // Mid-tier loss (25% without HARQ, eps=10‰): 0.25^4 = 3.9‰ <= 10‰ -> 3 repairs
+        // (1 immediate + 2 paced tail repairs).
         let mut tx_mid = Tx::new(1400);
         tx_mid.set_loss_rate_pct(25);
         accept(&mut tx_mid, 1, now);
         assert_eq!(tx_mid.take_repairs(now).len(), 1);
-        for step in 1..=3 {
+        for step in 1..=2 {
             assert_eq!(tx_mid.take_repairs(now + SPARSE_TAIL_STEP * step).len(), 1);
         }
-        assert!(tx_mid.take_repairs(now + SPARSE_TAIL_STEP * 4).is_empty());
+        assert!(tx_mid.take_repairs(now + SPARSE_TAIL_STEP * 3).is_empty());
 
         // Mid-batch loss recovery (45% -> 0%) must not underflow.
         let t1 = now + Duration::from_millis(50);
@@ -909,14 +976,20 @@ mod tests {
         let mut legacy = Tx::new(1400);
         let mut harq = Tx::new(1400);
         harq.set_harq_enabled(true);
-        for (loss, exp_legacy, exp_harq) in [(15, 3, 2), (25, 4, 3), (40, 5, 4)] {
+        // Closed-form binomial p^(1+r) <= eps (10‰ legacy, 20‰ HARQ) across 5%..45%.
+        for (loss, exp_legacy, exp_harq) in [(5, 1, 1), (10, 1, 1), (15, 2, 2), (25, 3, 2), (40, 5, 4)] {
             legacy.set_loss_rate_pct(loss);
             harq.set_loss_rate_pct(loss);
             legacy.batch_sources = 1;
             harq.batch_sources = 1;
-            assert_eq!(legacy.repair_targets().1, exp_legacy);
-            assert_eq!(harq.repair_targets().1, exp_harq);
+            assert_eq!(legacy.repair_targets().1, exp_legacy, "legacy loss={loss}");
+            assert_eq!(harq.repair_targets().1, exp_harq, "harq loss={loss}");
         }
+        // Correlated burst uplift ensures at least 2 repairs at 10% loss.
+        harq.set_loss_rate_pct(10);
+        harq.set_max_burst_loss(4);
+        harq.batch_sources = 1;
+        assert_eq!(harq.repair_targets().1, 2);
     }
 
     #[test]

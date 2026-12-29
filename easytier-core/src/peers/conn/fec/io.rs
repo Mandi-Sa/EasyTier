@@ -166,6 +166,10 @@ async fn writer<F: TunnelFilter + 'static>(
             let harq = fec.harq_enabled();
             tx.set_loss_rate_pct(fec.loss_rate_pct());
             tx.set_harq_enabled(harq);
+            tx.set_v2_enabled(fec.v2_enabled());
+            tx.set_confirmed_clean(fec.confirmed_clean());
+            tx.set_max_burst_loss(fec.max_burst_loss());
+            tx.set_source_lifetime(fec.source_lifetime());
             fec.set_tx_pps(tx.recent_tx_pps());
             tx.set_harq_timings(fec.harq_timings());
             tx.set_congestion_guarded(fec.congestion_guarded());

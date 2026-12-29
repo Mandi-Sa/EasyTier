@@ -99,6 +99,7 @@ impl Row {
 /// row still refers to its old, unknown source.
 pub(super) struct Decoder {
     max_symbol_len: usize,
+    recovery_lifetime: Duration,
     slots: Box<[Slot]>,
     rows: Vec<Row>,
     highest: Option<u64>,
@@ -109,11 +110,20 @@ impl Decoder {
     pub fn new(max_symbol_len: usize) -> Self {
         Self {
             max_symbol_len: max_symbol_len.min(u16::MAX as usize + 2),
+            recovery_lifetime: RECOVERY_LIFETIME,
             slots: (0..RECEIVE_WINDOW).map(|_| Slot::default()).collect(),
             rows: Vec::with_capacity(EQUATION_LIMIT),
             highest: None,
             pending_recovered: false,
         }
+    }
+
+    pub fn set_recovery_lifetime(&mut self, lifetime: Duration) {
+        self.recovery_lifetime = lifetime;
+    }
+
+    pub fn recovery_lifetime(&self) -> Duration {
+        self.recovery_lifetime
     }
 
     #[cfg(test)]
@@ -399,21 +409,23 @@ impl Decoder {
     }
 
     pub fn deadline(&self) -> Option<Instant> {
+        let lifetime = self.recovery_lifetime;
         self.slots
             .iter()
             .filter(|slot| !slot.expired)
-            .filter_map(|slot| slot.first.map(|first| first + RECOVERY_LIFETIME))
-            .chain(self.rows.iter().map(|row| row.first + RECOVERY_LIFETIME))
+            .filter_map(|slot| slot.first.map(|first| first + lifetime))
+            .chain(self.rows.iter().map(|row| row.first + lifetime))
             .min()
     }
 
     pub fn expire(&mut self, now: Instant) {
-        self.rows.retain(|row| row.first + RECOVERY_LIFETIME > now);
+        let lifetime = self.recovery_lifetime;
+        self.rows.retain(|row| row.first + lifetime > now);
         for index in 0..RECEIVE_WINDOW {
             if !self.slots[index].expired
                 && self.slots[index]
                     .first
-                    .is_some_and(|first| first + RECOVERY_LIFETIME <= now)
+                    .is_some_and(|first| first + lifetime <= now)
             {
                 self.rows.retain(|row| row.coefficients[index] == 0);
                 self.slots[index].symbol = None;

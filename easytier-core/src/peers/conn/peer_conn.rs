@@ -1733,19 +1733,51 @@ impl PeerConn {
                         let reply = if let Some(fec) = fec.as_ref().filter(|f| f.feedback_enabled())
                             && zc_packet.payload().len() >= 4
                         {
-                            let (wire_loss, residual_loss) = fec
-                                .rx_feedback_snapshot(crate::foundation::time::Instant::now())
-                                .unwrap_or((u8::MAX, 0));
-                            let mut buf = [0u8; 8];
-                            buf[..4].copy_from_slice(&zc_packet.payload()[..4]);
-                            buf[4..6].copy_from_slice(
-                                &crate::peers::conn::peer_conn_ping::FEC_FEEDBACK_MAGIC,
-                            );
-                            buf[6] = wire_loss;
-                            buf[7] = residual_loss;
-                            let mut pong = ZCPacket::new_with_payload(&buf);
-                            pong.fill_peer_manager_hdr(from_id, to_id, PacketType::Pong as u8);
-                            pong
+                            let now = crate::foundation::time::Instant::now();
+                            if fec.v2_enabled() {
+                                if let Some(tx_ts_ms) =
+                                    crate::peers::conn::peer_conn_ping::parse_ping_tx_ts_ms(
+                                        zc_packet.payload(),
+                                    )
+                                {
+                                    fec.record_ping_owd(
+                                        tx_ts_ms,
+                                        crate::peers::conn::peer_conn_ping::monotonic_ms_now(),
+                                        now,
+                                    );
+                                }
+                                let fb = fec.rx_feedback_snapshot_v2(now);
+                                let mut buf = [0u8; 13];
+                                buf[..4].copy_from_slice(&zc_packet.payload()[..4]);
+                                buf[4..6].copy_from_slice(
+                                    &crate::peers::conn::peer_conn_ping::FEC_FEEDBACK_V2_MAGIC,
+                                );
+                                if let Some(fb) = fb {
+                                    buf[6] = fb.wire_loss_pct;
+                                    buf[7] = fb.residual_loss_pct;
+                                    buf[8] = fb.max_burst_loss;
+                                    buf[9..11].copy_from_slice(&fb.owd_queue_ms.to_le_bytes());
+                                    buf[11..13].copy_from_slice(&fb.rx_rate_8k.to_le_bytes());
+                                } else {
+                                    buf[6] = u8::MAX;
+                                }
+                                let mut pong = ZCPacket::new_with_payload(&buf);
+                                pong.fill_peer_manager_hdr(from_id, to_id, PacketType::Pong as u8);
+                                pong
+                            } else {
+                                let (wire_loss, residual_loss) =
+                                    fec.rx_feedback_snapshot(now).unwrap_or((u8::MAX, 0));
+                                let mut buf = [0u8; 8];
+                                buf[..4].copy_from_slice(&zc_packet.payload()[..4]);
+                                buf[4..6].copy_from_slice(
+                                    &crate::peers::conn::peer_conn_ping::FEC_FEEDBACK_MAGIC,
+                                );
+                                buf[6] = wire_loss;
+                                buf[7] = residual_loss;
+                                let mut pong = ZCPacket::new_with_payload(&buf);
+                                pong.fill_peer_manager_hdr(from_id, to_id, PacketType::Pong as u8);
+                                pong
+                            }
                         } else {
                             zc_packet.mut_peer_manager_header().unwrap().packet_type =
                                 PacketType::Pong as u8;

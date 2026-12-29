@@ -2,8 +2,8 @@ use bytes::BytesMut;
 
 use crate::packet::{
     FEC_KIND_MASK as KIND_MASK, FEC_NACK_KIND as NACK, FEC_REPAIR_KIND as REPAIR,
-    FEC_SOURCE_KIND as SOURCE, PEER_MANAGER_HEADER_SIZE, PacketType, UDP_TUNNEL_HEADER_SIZE,
-    ZCPacket, ZCPacketType,
+    FEC_RETX_SOURCE_KIND as RETX_SOURCE, FEC_SOURCE_KIND as SOURCE, PEER_MANAGER_HEADER_SIZE,
+    PacketType, UDP_TUNNEL_HEADER_SIZE, ZCPacket, ZCPacketType,
 };
 
 use super::codec::WINDOW;
@@ -19,6 +19,7 @@ const _: () = assert!(REPAIR_HEADER_SIZE + 2 == crate::packet::FEC_MAX_OVERHEAD)
 pub(super) enum FrameKind {
     Plain,
     Source,
+    RetxSource,
     Repair,
     Nack,
     Invalid,
@@ -41,6 +42,7 @@ pub(super) fn classify(packet: &ZCPacket) -> FrameKind {
     match kind & KIND_MASK {
         0 => FrameKind::Plain,
         SOURCE if kind == SOURCE => FrameKind::Source,
+        SOURCE if kind == RETX_SOURCE => FrameKind::RetxSource,
         REPAIR => FrameKind::Repair,
         NACK if kind == NACK => FrameKind::Nack,
         _ => FrameKind::Invalid,
@@ -74,6 +76,14 @@ pub(super) fn wrap_source_bytes(id: u64, peer: &[u8]) -> ZCPacket {
     let mut data = Vec::with_capacity(SOURCE_HEADER_SIZE + peer.len());
     data.extend_from_slice(&id.to_le_bytes());
     data.push(SOURCE);
+    data.extend_from_slice(peer);
+    wrap(&data)
+}
+
+pub(super) fn wrap_retx_source_bytes(id: u64, peer: &[u8]) -> ZCPacket {
+    let mut data = Vec::with_capacity(SOURCE_HEADER_SIZE + peer.len());
+    data.extend_from_slice(&id.to_le_bytes());
+    data.push(RETX_SOURCE);
     data.extend_from_slice(peer);
     wrap(&data)
 }
@@ -116,8 +126,12 @@ pub(super) fn wrap_repair(first: u64, count: usize, repair: u32, symbol: &[u8]) 
     wrap(&data)
 }
 
-pub(super) fn parse_source(packet: &ZCPacket, max_symbol_len: usize) -> Option<(u64, &[u8])> {
-    if classify(packet) != FrameKind::Source {
+fn parse_source_inner(
+    packet: &ZCPacket,
+    expected: FrameKind,
+    max_symbol_len: usize,
+) -> Option<(u64, &[u8])> {
+    if classify(packet) != expected {
         return None;
     }
     let data = packet.tunnel_payload();
@@ -125,6 +139,14 @@ pub(super) fn parse_source(packet: &ZCPacket, max_symbol_len: usize) -> Option<(
     let peer = data.get(SOURCE_HEADER_SIZE..)?;
     (id != u64::MAX && peer.len() + 2 <= max_symbol_len && eligible_peer(peer))
         .then_some((id, peer))
+}
+
+pub(super) fn parse_source(packet: &ZCPacket, max_symbol_len: usize) -> Option<(u64, &[u8])> {
+    parse_source_inner(packet, FrameKind::Source, max_symbol_len)
+}
+
+pub(super) fn parse_retx_source(packet: &ZCPacket, max_symbol_len: usize) -> Option<(u64, &[u8])> {
+    parse_source_inner(packet, FrameKind::RetxSource, max_symbol_len)
 }
 
 pub(super) fn parse_repair(
@@ -313,11 +335,19 @@ mod tests {
             assert!(parse_repair(&packet, 1400).is_none());
         }
         assert!(parse_repair(&repair, symbol.len() - 1).is_none());
-        for kind in [0, SOURCE | 1, REPAIR, KIND_MASK] {
+        for kind in [0, SOURCE | 1, SOURCE | 2, REPAIR, KIND_MASK] {
             let mut data = frame.tunnel_payload().to_vec();
             data[KIND_OFFSET] = kind;
             assert!(parse_source(&wrap(&data), 1400).is_none());
         }
+        let retx = wrap_retx_source_bytes(17, source.tunnel_payload());
+        assert_eq!(classify(&retx), FrameKind::RetxSource);
+        assert!(!retx.is_lossy());
+        assert_eq!(
+            parse_retx_source(&retx, 1400),
+            Some((17, source.tunnel_payload()))
+        );
+        assert!(parse_source(&retx, 1400).is_none());
         for (offset, value) in [(KIND_OFFSET, SOURCE), (KIND_OFFSET, KIND_MASK), (9, 1)] {
             let mut data = repair.tunnel_payload().to_vec();
             data[offset] = value;
