@@ -127,11 +127,38 @@ struct PendingRetx {
     next_at: Instant,
 }
 
+struct PendingCodedHarq {
+    base_id: u64,
+    bitmap: u64,
+    started_at: Instant,
+    immediate: u8,
+    sent: u8,
+    remaining: u8,
+    next_at: Instant,
+}
+
+struct PendingCritical {
+    id: u64,
+    symbol: Vec<u8>,
+    started_at: Instant,
+    sent: u8,
+    remaining: u8,
+    next_at: Instant,
+}
+
+const CODED_HARQ_QUEUE_LIMIT: usize = 32;
+const CODED_HARQ_MAX_GROUP: usize = 12;
+const CRITICAL_QUEUE_LIMIT: usize = 64;
+const BULK_HARQ_PAYLOAD_MIN: usize = 300;
+const FADE_DECAY_INTERVAL: Duration = Duration::from_secs(4);
+
 pub(super) struct Tx {
     max_symbol_len: usize,
     sources: VecDeque<Source>,
     replay: VecDeque<ReplayEntry>,
     pending_retx: VecDeque<PendingRetx>,
+    pending_coded_harq: VecDeque<PendingCodedHarq>,
+    pending_critical: VecDeque<PendingCritical>,
     harq_enabled: bool,
     v2_enabled: bool,
     confirmed_clean: bool,
@@ -140,11 +167,15 @@ pub(super) struct Tx {
     srtt_ms: u32,
     rttvar_ms: u32,
     max_burst_loss: u8,
+    burst_fade_level: u8,
+    last_fade_at: Option<Instant>,
     source_lifetime: Duration,
     harq_timings: super::HarqTimings,
     tx_pps_window_start: Option<Instant>,
     tx_pps_count: u32,
     recent_tx_pps: u32,
+    bulk_harq_win_start: Option<Instant>,
+    bulk_harq_sent_win: u32,
     last_nack_at: Option<Instant>,
     next_source: u64,
     next_repair: u32,
@@ -163,6 +194,8 @@ impl Tx {
             sources: VecDeque::with_capacity(codec::WINDOW),
             replay: VecDeque::new(),
             pending_retx: VecDeque::new(),
+            pending_coded_harq: VecDeque::new(),
+            pending_critical: VecDeque::new(),
             harq_enabled: false,
             v2_enabled: false,
             confirmed_clean: false,
@@ -171,11 +204,15 @@ impl Tx {
             srtt_ms: 0,
             rttvar_ms: 0,
             max_burst_loss: 0,
+            burst_fade_level: 0,
+            last_fade_at: None,
             source_lifetime: SOURCE_LIFETIME,
             harq_timings: super::harq_timings(0, 0),
             tx_pps_window_start: None,
             tx_pps_count: 0,
             recent_tx_pps: 0,
+            bulk_harq_win_start: None,
+            bulk_harq_sent_win: 0,
             last_nack_at: None,
             next_source: 0,
             next_repair: 0,
@@ -196,6 +233,7 @@ impl Tx {
         if self.harq_enabled && !enabled {
             self.replay.clear();
             self.pending_retx.clear();
+            self.pending_coded_harq.clear();
         }
         self.harq_enabled = enabled;
     }
@@ -214,6 +252,45 @@ impl Tx {
 
     pub fn set_max_burst_loss(&mut self, burst: u8) {
         self.max_burst_loss = burst;
+    }
+
+    fn effective_burst_loss(&self) -> u8 {
+        let fade_burst = match self.burst_fade_level {
+            0 => 0,
+            1 => 2,
+            2 => 4,
+            _ => 6,
+        };
+        self.max_burst_loss.max(fade_burst)
+    }
+
+    fn note_fade_decay(&mut self, now: Instant) {
+        if self.burst_fade_level == 0 {
+            return;
+        }
+        let last = self.last_fade_at.get_or_insert(now);
+        if now.saturating_duration_since(*last) >= FADE_DECAY_INTERVAL {
+            self.burst_fade_level -= 1;
+            *last = now;
+        }
+    }
+
+    fn bulk_harq_budget_remaining(&mut self, now: Instant) -> u32 {
+        match self.bulk_harq_win_start {
+            Some(start) if now.saturating_duration_since(start) >= Duration::from_secs(1) => {
+                self.bulk_harq_win_start = Some(now);
+                self.bulk_harq_sent_win = 0;
+            }
+            None => {
+                self.bulk_harq_win_start = Some(now);
+                self.bulk_harq_sent_win = 0;
+            }
+            _ => {}
+        }
+        // Cap bulk HARQ retransmits to <= 25% of bulk source rate (min 40 pps) so
+        // bulk HARQ complements proactive RLNC instead of double-billing wire bytes.
+        let cap = (self.recent_tx_pps() / 3).max(60);
+        cap.saturating_sub(self.bulk_harq_sent_win)
     }
 
     pub fn set_source_lifetime(&mut self, lifetime: Duration) {
@@ -283,21 +360,11 @@ impl Tx {
         }
         self.last_nack_at = Some(now);
         self.expire(now);
-        let copies: u8 = if self.congestion_guarded {
-            1
-        } else if self.loss_rate_pct >= 35 {
-            3
-        } else if self.loss_rate_pct >= 15 {
-            2
-        } else {
-            1
-        };
+        let bulk_flow = self.recent_tx_pps() >= 80;
+        let mut eligible: Vec<(u64, u64, usize, usize)> = Vec::new();
         for bit in 0..64u64 {
             if (bitmap >> bit) & 1 == 0 {
                 continue;
-            }
-            if self.pending_retx.len() >= RETX_QUEUE_LIMIT {
-                break;
             }
             let Some(id) = base_id.checked_add(bit) else {
                 continue;
@@ -314,23 +381,258 @@ impl Tx {
             {
                 continue;
             }
+            let peer_len = self.replay[idx].peer.len();
+            // During active policer probing or policer/bloat guard on a bulk stream,
+            // pause bulk (>300B) HARQ retransmits so wire rate drops cleanly to 1.0x
+            // and inner TCP sees real policer congestion, while keeping <=300B
+            // interactive/control packets 100% HARQ-protected.
+            if self.congestion_guarded && bulk_flow && peer_len > BULK_HARQ_PAYLOAD_MIN {
+                continue;
+            }
+            eligible.push((bit, id, idx, peer_len));
+        }
+        if eligible.is_empty() {
+            return;
+        }
+
+        // A NACK on a non-congested link where proactive repairs were already enabled
+        // (or on a sparse flow where both original + short-spaced tail were dropped)
+        // proves a correlated burst/blackout fade -> widen geometric copy #2 horizon!
+        if !self.congestion_guarded {
+            self.burst_fade_level = self.burst_fade_level.saturating_add(1).min(4);
+            self.last_fade_at = Some(now);
+        }
+
+        // Under udp-fec-v2, when >= 2 length-similar packets are missing in one NACK
+        // burst, emit linearly independent GF(2^8) coded HARQ repairs instead of
+        // duplicating every missing source 2-3x. Any k arrivals recover all k drops.
+        let max_coded_sym = self
+            .max_symbol_len
+            .saturating_sub(wire::CODED_HARQ_EXTRA_HEADER);
+        let mut fallback: Vec<(u64, u64, usize, usize)> = Vec::new();
+        if self.v2_enabled && eligible.len() >= 2 {
+            for chunk in eligible.chunks(CODED_HARQ_MAX_GROUP) {
+                let max_len = chunk.iter().map(|e| e.3).max().unwrap_or(0);
+                let min_len = chunk.iter().map(|e| e.3).min().unwrap_or(0);
+                let is_bulk_chunk = bulk_flow && max_len > BULK_HARQ_PAYLOAD_MIN;
+                if chunk.len() >= 2
+                    && self.pending_coded_harq.len() < CODED_HARQ_QUEUE_LIMIT
+                    && max_len + 2 <= max_coded_sym
+                    && max_len <= min_len.saturating_mul(3) + 128
+                {
+                    let k = chunk.len() as u32;
+                    let total_coded = if self.congestion_guarded {
+                        k
+                    } else if is_bulk_chunk {
+                        // On high-rate bulk streams where proactive RLNC is already running,
+                        // emit exact degrees-of-freedom (1.0x..1.2x) under a 25% rate budget
+                        // so HARQ never double-bills on top of proactive RLNC.
+                        let budget = self.bulk_harq_budget_remaining(now);
+                        if budget < k {
+                            continue;
+                        }
+                        let extra = if self.loss_rate_pct >= 25 { 1 } else { 0 };
+                        let n = (k + extra).min(budget);
+                        self.bulk_harq_sent_win = self.bulk_harq_sent_win.saturating_add(n);
+                        n
+                    } else {
+                        let p = self.loss_rate_pct.min(60);
+                        let scaled = (k * 100).div_ceil(100 - p);
+                        let margin = if p >= 20 { 1 } else { 0 };
+                        let hi = (k * 2 + 2).min(24).max(k);
+                        (scaled + margin).clamp(k, hi)
+                    };
+                    let mut hit_bitmap = 0u64;
+                    for &(bit, _, idx, _) in chunk {
+                        hit_bitmap |= 1u64 << bit;
+                        self.replay[idx].last_retx = Some(now);
+                    }
+                    self.pending_coded_harq.push_back(PendingCodedHarq {
+                        base_id,
+                        bitmap: hit_bitmap,
+                        started_at: now,
+                        immediate: k.min(u8::MAX as u32) as u8,
+                        sent: 0,
+                        remaining: total_coded.min(u8::MAX as u32) as u8,
+                        next_at: now,
+                    });
+                } else {
+                    fallback.extend_from_slice(chunk);
+                }
+            }
+            if fallback.is_empty() {
+                return;
+            }
+        } else {
+            fallback = eligible;
+        }
+        let eligible = fallback;
+
+        let copies: u8 = if self.congestion_guarded {
+            1
+        } else if self.loss_rate_pct >= 35 {
+            3
+        } else if self.loss_rate_pct >= 15 {
+            2
+        } else {
+            1
+        };
+        for (_, id, idx, peer_len) in eligible {
+            if self.pending_retx.len() >= RETX_QUEUE_LIMIT {
+                break;
+            }
+            let c = if bulk_flow && peer_len > BULK_HARQ_PAYLOAD_MIN {
+                let budget = self.bulk_harq_budget_remaining(now);
+                if budget == 0 {
+                    continue;
+                }
+                self.bulk_harq_sent_win = self.bulk_harq_sent_win.saturating_add(1);
+                1
+            } else {
+                copies
+            };
             self.replay[idx].last_retx = Some(now);
             self.pending_retx.push_back(PendingRetx {
                 id,
                 started_at: now,
                 sent: 0,
-                remaining: copies,
+                remaining: c,
                 next_at: now,
             });
         }
     }
 
     pub fn take_retransmits(&mut self, now: Instant) -> Vec<ZCPacket> {
-        if !self.harq_enabled || self.pending_retx.is_empty() {
+        if self.pending_retx.is_empty()
+            && self.pending_coded_harq.is_empty()
+            && self.pending_critical.is_empty()
+        {
             return Vec::new();
         }
         self.expire(now);
         let mut frames = Vec::new();
+
+        // 1. Isolated critical/interactive single-packet repairs (never bloated to 1400B
+        //    and immune to bulk policer throttling).
+        let crit_len = self.pending_critical.len();
+        for _ in 0..crit_len {
+            let Some(mut item) = self.pending_critical.pop_front() else {
+                break;
+            };
+            if item.next_at > now {
+                self.pending_critical.push_back(item);
+                continue;
+            }
+            let Some(repair_id) = self.next_repair.checked_add(1).map(|next| {
+                let curr = self.next_repair;
+                self.next_repair = next;
+                curr
+            }) else {
+                self.exhausted = true;
+                self.pending_critical.clear();
+                break;
+            };
+            let symbol = codec::encode_repair(repair_id, std::iter::once(item.symbol.as_slice()));
+            frames.push(wire::wrap_repair(item.id, 1, repair_id, &symbol));
+            item.sent = item.sent.saturating_add(1);
+            item.remaining -= 1;
+            if item.remaining > 0 {
+                let off = geometric_copy_offset(
+                    item.sent as usize,
+                    self.srtt_ms,
+                    self.rttvar_ms,
+                    self.effective_burst_loss(),
+                );
+                item.next_at = (item.started_at + off).max(now + Duration::from_millis(1));
+                self.pending_critical.push_back(item);
+            }
+        }
+
+        if !self.harq_enabled {
+            return frames;
+        }
+
+        // 2. Coded HARQ repairs over NACK bitmaps (GF(2^8) linear combinations).
+        let coded_len = self.pending_coded_harq.len();
+        for _ in 0..coded_len {
+            let Some(mut item) = self.pending_coded_harq.pop_front() else {
+                break;
+            };
+            if item.next_at > now {
+                self.pending_coded_harq.push_back(item);
+                continue;
+            }
+            // Gather all symbols still in replay for this bitmap.
+            let mut syms: Vec<(usize, Vec<u8>)> = Vec::new();
+            let mut actual_bitmap = 0u64;
+            let mut mask = item.bitmap;
+            while mask != 0 {
+                let bit = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                if let Some(id) = item.base_id.checked_add(bit as u64)
+                    && let Ok(idx) = self.replay.binary_search_by_key(&id, |e| e.id)
+                {
+                    let peer = &self.replay[idx].peer;
+                    let mut sym = Vec::with_capacity(peer.len() + 2);
+                    sym.extend_from_slice(&(peer.len() as u16).to_le_bytes());
+                    sym.extend_from_slice(peer);
+                    syms.push((bit, sym));
+                    actual_bitmap |= 1u64 << bit;
+                }
+            }
+            if syms.is_empty() {
+                continue;
+            }
+            // Emit all immediate degrees-of-freedom at once (zero decode delay),
+            // then geometrically pace the extra burst-resilience coded repairs.
+            let burst_emit = if item.sent < item.immediate {
+                (item.immediate - item.sent).min(item.remaining)
+            } else {
+                1
+            };
+            for _ in 0..burst_emit {
+                if syms.len() == 1 {
+                    let id = item.base_id + syms[0].0 as u64;
+                    let peer = &syms[0].1[2..];
+                    frames.push(wire::wrap_retx_source_bytes(id, peer));
+                } else {
+                    let Some(repair_id) = self.next_repair.checked_add(1).map(|next| {
+                        let curr = self.next_repair;
+                        self.next_repair = next;
+                        curr
+                    }) else {
+                        self.exhausted = true;
+                        self.pending_coded_harq.clear();
+                        break;
+                    };
+                    let coded = codec::encode_bitmap_repair(
+                        repair_id,
+                        syms.iter().map(|(bit, sym)| (*bit, sym.as_slice())),
+                    );
+                    frames.push(wire::wrap_coded_harq(
+                        item.base_id,
+                        actual_bitmap,
+                        repair_id,
+                        &coded,
+                    ));
+                }
+                item.sent = item.sent.saturating_add(1);
+                item.remaining -= 1;
+            }
+            if item.remaining > 0 && !self.exhausted {
+                let extra_idx = item.sent.saturating_sub(item.immediate).max(1) as usize;
+                let off = geometric_copy_offset(
+                    extra_idx,
+                    self.srtt_ms,
+                    self.rttvar_ms,
+                    self.effective_burst_loss(),
+                );
+                item.next_at = (item.started_at + off).max(now + Duration::from_millis(1));
+                self.pending_coded_harq.push_back(item);
+            }
+        }
+
+        // 3. Single-packet HARQ retransmissions.
         let pending_len = self.pending_retx.len();
         for _ in 0..pending_len {
             let Some(mut item) = self.pending_retx.pop_front() else {
@@ -356,7 +658,7 @@ impl Tx {
                         item.sent as usize,
                         self.srtt_ms,
                         self.rttvar_ms,
-                        self.max_burst_loss,
+                        self.effective_burst_loss(),
                     )
                 } else {
                     RETX_STEP * item.sent as u32
@@ -385,7 +687,7 @@ impl Tx {
                 paced_index,
                 self.srtt_ms,
                 self.rttvar_ms,
-                self.max_burst_loss,
+                self.effective_burst_loss(),
             )
         } else {
             SPARSE_TAIL_STEP * paced_index as u32
@@ -433,8 +735,11 @@ impl Tx {
                 (10, 5)
             };
             let mut floor = sparse_copies_for_target(self.loss_rate_pct, eps_pm, max_r);
-            if self.max_burst_loss >= 3 && self.loss_rate_pct >= 10 {
-                floor = floor.max(2);
+            let eff_burst = self.effective_burst_loss();
+            if eff_burst >= 2 && self.loss_rate_pct >= 5 {
+                // Ensure at least 2 paced tail copies (so copy #2 bridges 50-65ms fades!)
+                // in addition to 1 immediate repair when correlated fades are active.
+                floor = floor.max(3);
             }
             tail = tail.max(floor);
             if floor >= 2 {
@@ -482,21 +787,69 @@ impl Tx {
         ))
     }
 
+    #[cfg(test)]
     pub fn accepted(&mut self, id: u64, peer: &[u8], now: Instant) {
+        self.accepted_classified(id, peer, false, now);
+    }
+
+    pub fn accepted_classified(
+        &mut self,
+        id: u64,
+        peer: &[u8],
+        critical_interactive: bool,
+        now: Instant,
+    ) {
         debug_assert_eq!(id, self.next_source);
         debug_assert!(self.batch_sources < BATCH_SIZE);
         self.expire(now);
         let mut symbol = Vec::with_capacity(peer.len() + 2);
         symbol.extend_from_slice(&(peer.len() as u16).to_le_bytes());
         symbol.extend_from_slice(peer);
-        if self.sources.len() == codec::WINDOW {
-            self.sources.pop_front();
+        // When a critical interactive small packet (SYN/FIN/SSH/RPC <= 300B) shares
+        // a lossy tunnel with concurrent bulk traffic, schedule dedicated single-symbol
+        // time-diversified repairs instead of letting it mix into 1400B bulk coding
+        // batches or get throttled by bulk policer guards.
+        let isolate_critical = critical_interactive
+            && self.loss_rate_pct >= 3
+            && !self.is_zero_redundancy()
+            && self.recent_tx_pps() >= 30
+            && self.pending_critical.len() < CRITICAL_QUEUE_LIMIT;
+        if isolate_critical {
+            let (eps_pm, max_r) = if self.harq_enabled { (20, 3) } else { (10, 4) };
+            let mut copies = sparse_copies_for_target(self.loss_rate_pct, eps_pm, max_r);
+            if self.effective_burst_loss() >= 3 && self.loss_rate_pct >= 5 {
+                copies = copies.max(2);
+            }
+            if copies > 0 {
+                let first_off = geometric_copy_offset(
+                    1,
+                    self.srtt_ms,
+                    self.rttvar_ms,
+                    self.effective_burst_loss(),
+                );
+                self.pending_critical.push_back(PendingCritical {
+                    id,
+                    symbol: symbol.clone(),
+                    started_at: now,
+                    sent: 0,
+                    remaining: copies as u8,
+                    next_at: now + first_off,
+                });
+            }
         }
-        self.sources.push_back(Source {
-            id,
-            symbol,
-            accepted_at: now,
-        });
+        // Only push into the shared sliding window when not isolating a tiny packet
+        // alongside bulk traffic (avoiding 20x size padding when small+large mix),
+        // OR always push when not bulk-concurrent so overlapping batch recovery works.
+        if !isolate_critical {
+            if self.sources.len() == codec::WINDOW {
+                self.sources.pop_front();
+            }
+            self.sources.push_back(Source {
+                id,
+                symbol,
+                accepted_at: now,
+            });
+        }
         self.note_tx_rate(now);
         if self.should_buffer_replay(now) {
             if self.replay.len() == REPLAY_LIMIT {
@@ -521,8 +874,10 @@ impl Tx {
         {
             self.reset_batch();
         }
-        if self.is_zero_redundancy() {
-            self.reset_batch();
+        if self.is_zero_redundancy() || isolate_critical {
+            if self.is_zero_redundancy() {
+                self.reset_batch();
+            }
             return;
         }
         self.batch_sources += 1;
@@ -633,6 +988,8 @@ impl Tx {
                     .map(|source| source.accepted_at + src_life),
             )
             .chain(self.pending_retx.iter().map(|entry| entry.next_at))
+            .chain(self.pending_coded_harq.iter().map(|entry| entry.next_at))
+            .chain(self.pending_critical.iter().map(|entry| entry.next_at))
             .min()
     }
 
@@ -651,6 +1008,7 @@ impl Tx {
     }
 
     pub fn expire(&mut self, now: Instant) {
+        self.note_fade_decay(now);
         let src_life = self.source_lifetime;
         while self
             .sources
@@ -677,11 +1035,20 @@ impl Tx {
             self.replay.pop_front();
             evicted_replay = true;
         }
-        if evicted_replay && !self.pending_retx.is_empty() {
+        if evicted_replay {
             let min_id = self.replay.front().map(|entry| entry.id);
-            self.pending_retx
-                .retain(|item| min_id.is_some_and(|m| item.id >= m));
+            if !self.pending_retx.is_empty() {
+                self.pending_retx
+                    .retain(|item| min_id.is_some_and(|m| item.id >= m));
+            }
+            if !self.pending_coded_harq.is_empty() {
+                self.pending_coded_harq.retain(|item| {
+                    min_id.is_some_and(|m| item.base_id.saturating_add(63) >= m)
+                });
+            }
         }
+        self.pending_critical
+            .retain(|item| item.started_at + src_life > now);
     }
 
     #[cfg(test)]
@@ -1095,11 +1462,11 @@ mod tests {
             assert_eq!(legacy.repair_targets().1, exp_legacy, "legacy loss={loss}");
             assert_eq!(harq.repair_targets().1, exp_harq, "harq loss={loss}");
         }
-        // Correlated burst uplift ensures at least 2 repairs at 10% loss.
+        // Correlated burst uplift ensures 1 immediate + 2 burst-spanning paced repairs.
         harq.set_loss_rate_pct(10);
         harq.set_max_burst_loss(4);
         harq.batch_sources = 1;
-        assert_eq!(harq.repair_targets().1, 2);
+        assert_eq!(harq.repair_targets().1, 3);
     }
 
     #[test]

@@ -1280,3 +1280,158 @@ fn three_sigma_queue_ignores_physical_jitter_and_geometric_spacing_stretches_on_
     assert!(wan_norm_2 <= Duration::from_millis(20));
     assert!(wan_burst_2 >= Duration::from_millis(50), "wan_burst_2={wan_burst_2:?}");
 }
+
+#[test]
+fn coded_harq_recovers_multi_packet_nack_burst_with_fewer_frames() {
+    let mut tx = super::send::Tx::new(1400);
+    let mut rx = codec::Decoder::new(1400);
+    tx.set_harq_enabled(true);
+    tx.set_v2_enabled(true);
+    tx.set_loss_rate_pct(35);
+    tx.set_rtt_ms(100, 10);
+
+    let t0 = Instant::now();
+    let mut originals = Vec::new();
+    for id in 0..8u8 {
+        let pkt = source(id + 10, 400);
+        let (sid, _) = tx.prepare(&pkt).unwrap();
+        tx.accepted(sid, pkt.tunnel_payload(), t0);
+        originals.push(pkt.clone());
+        // Deliver ids 0,1,6,7 to receiver; drop 2,3,4,5 (4-packet burst!)
+        if !(2..=5).contains(&id) {
+            rx.source(sid, pkt.tunnel_payload(), t0);
+        }
+    }
+    // Receiver NACKs ids 2,3,4,5 (bitmap 0b1111 at base_id=2)
+    tx.on_nack(2, 0b1111, t0 + Duration::from_millis(60));
+    let mut coded_frames = Vec::new();
+    for step in 0..10u64 {
+        let at = t0 + Duration::from_millis(60 + step * 15);
+        coded_frames.extend(tx.take_retransmits(at));
+    }
+    // Uncoded 35% HARQ would have sent 4 * 3 = 12 frames; coded HARQ sends 7-8.
+    assert!(
+        (6..=9).contains(&coded_frames.len()),
+        "coded_frames={}",
+        coded_frames.len()
+    );
+    assert!(coded_frames
+        .iter()
+        .all(|f| wire::classify(f) == wire::FrameKind::CodedHarq));
+
+    // Drop 2 of the coded frames arbitrarily: any 4 surviving coded frames must recover ALL 4!
+    for f in coded_frames.iter().skip(2).take(4) {
+        let (base_id, bitmap, repair_id, sym) = wire::parse_coded_harq(f, 1400).unwrap();
+        rx.repair_bitmap(base_id, bitmap, repair_id, sym, t0 + Duration::from_millis(120));
+    }
+    let mut recovered = BTreeMap::new();
+    while let Some((id, peer, _)) = rx.take_recovered() {
+        recovered.insert(id, peer.to_vec());
+    }
+    assert_eq!(recovered.len(), 4);
+    for id in 2..=5usize {
+        assert_eq!(recovered[&(id as u64)], originals[id].tunnel_payload());
+    }
+}
+
+#[test]
+fn critical_interactive_isolation_avoids_bulk_bloat_and_policer_starvation() {
+    let mut tx = super::send::Tx::new(1400);
+    tx.set_harq_enabled(true);
+    tx.set_v2_enabled(true);
+    tx.set_loss_rate_pct(20);
+    tx.set_rtt_ms(100, 10);
+    // Bulk traffic is under 0% policer guard!
+    tx.set_bulk_fec_cap_pct(0);
+    let t0 = Instant::now();
+    // Simulate concurrent bulk rate (>= 30 pps)
+    for i in 0..40u8 {
+        let bulk = source(i, 1200);
+        let (id, _) = tx.prepare(&bulk).unwrap();
+        tx.accepted_classified(id, bulk.tunnel_payload(), false, t0);
+        let _ = tx.take_repairs(t0);
+    }
+    // Now a 64B critical interactive packet (e.g. TCP SYN / SSH keystroke) arrives:
+    let small = source(99, 64);
+    let (sid, _) = tx.prepare(&small).unwrap();
+    tx.accepted_classified(sid, small.tunnel_payload(), true, t0);
+    // Must produce compact (~90B, NOT 1200B!) repairs despite bulk_fec_cap_pct == 0!
+    let mut crit_repairs = Vec::new();
+    for step in 1..=10u64 {
+        crit_repairs.extend(tx.take_retransmits(t0 + Duration::from_millis(step * 10)));
+    }
+    assert!(crit_repairs.len() >= 2, "got {}", crit_repairs.len());
+    for r in &crit_repairs {
+        assert!(
+            r.tunnel_payload().len() < 160,
+            "repair bloated to {} bytes!",
+            r.tunnel_payload().len()
+        );
+    }
+}
+
+#[test]
+fn peer_link_prior_seeds_cold_connection_and_decays_with_ttl() {
+    let fec = PeerConnFec::new(
+        &Flags {
+            enable_udp_fec: true,
+            ..Default::default()
+        },
+        None,
+    );
+    let t0 = Instant::now();
+    let prior = super::PeerLinkPrior {
+        wire_loss_pct: 40,
+        max_burst_loss: 6,
+        min_rtt_ms: 110,
+        updated_at: t0,
+    };
+    // At half TTL (60s), loss prior decays linearly to ~20%.
+    fec.apply_link_prior(prior, t0 + Duration::from_secs(60));
+    assert!((19..=21).contains(&fec.loss_rate_pct()));
+    assert!(fec.max_burst_loss() >= 2);
+    // Expired prior (>= 120s) is ignored on a fresh connection.
+    let fresh = PeerConnFec::new(&Flags { enable_udp_fec: true, ..Default::default() }, None);
+    fresh.apply_link_prior(prior, t0 + Duration::from_secs(125));
+    assert_eq!(fresh.loss_rate_pct(), 0);
+}
+
+#[test]
+fn coded_harq_chunks_large_24_packet_nack_burst_without_panicking() {
+    let mut tx = super::send::Tx::new(1400);
+    let mut rx = codec::Decoder::new(1400);
+    tx.set_harq_enabled(true);
+    tx.set_v2_enabled(true);
+    tx.set_loss_rate_pct(35);
+    tx.set_rtt_ms(100, 10);
+
+    let t0 = Instant::now();
+    let mut originals = Vec::new();
+    for id in 0..28u8 {
+        let pkt = source(id, 400);
+        let (sid, _) = tx.prepare(&pkt).unwrap();
+        tx.accepted(sid, pkt.tunnel_payload(), t0);
+        let _ = tx.take_repairs(t0);
+        originals.push(pkt.clone());
+        if id >= 24 {
+            rx.source(sid, pkt.tunnel_payload(), t0);
+        }
+    }
+    // 24 consecutive dropped packets in one NACK bitmap (previously panicked clamp(24, 16)!)
+    tx.on_nack(0, (1u64 << 24) - 1, t0 + Duration::from_millis(60));
+    let mut frames = Vec::new();
+    for step in 0..10u64 {
+        frames.extend(tx.take_retransmits(t0 + Duration::from_millis(60 + step * 15)));
+    }
+    assert!(frames.len() >= 24);
+    for f in &frames {
+        if let Some((base_id, bitmap, repair_id, sym)) = wire::parse_coded_harq(f, 1400) {
+            rx.repair_bitmap(base_id, bitmap, repair_id, sym, t0 + Duration::from_millis(120));
+        }
+    }
+    let mut recovered = BTreeMap::new();
+    while let Some((id, peer, _)) = rx.take_recovered() {
+        recovered.insert(id, peer.to_vec());
+    }
+    assert_eq!(recovered.len(), 24);
+}

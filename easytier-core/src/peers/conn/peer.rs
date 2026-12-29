@@ -16,6 +16,7 @@ use tokio::{select, sync::mpsc};
 use tracing::Instrument;
 
 use super::{
+    fec::PeerLinkPrior,
     peer_conn::{PeerConn, PeerConnId},
     peer_flow::FlowBindings,
 };
@@ -69,6 +70,7 @@ pub struct Peer {
     default_conn: Arc<ArcSwapOption<PeerConn>>,
     default_conn_update_lock: Arc<Mutex<()>>,
     flow_bindings: Mutex<FlowBindings>,
+    link_prior: Arc<Mutex<Option<PeerLinkPrior>>>,
     data_active: Arc<AtomicBool>,
     peer_identity_type: Arc<AtomicCell<Option<PeerIdentityType>>>,
     connection_binding: Arc<RwLock<Option<Vec<u8>>>>,
@@ -93,8 +95,10 @@ impl Peer {
         let default_conn_update_lock = Arc::new(Mutex::new(()));
         let data_active = Arc::new(AtomicBool::new(false));
         let flow_bindings = Mutex::new(FlowBindings::default());
+        let link_prior: Arc<Mutex<Option<PeerLinkPrior>>> = Arc::new(Mutex::new(None));
 
         let conns_copy = conns.clone();
+        let link_prior_close = link_prior.clone();
         let shutdown_notifier_copy = shutdown_notifier.clone();
         let context_copy = context.clone();
         let default_conn_copy = default_conn.clone();
@@ -130,6 +134,9 @@ impl Peer {
                             };
 
                             if let Some((_, conn)) = removed_conn {
+                                if let Some(prior) = conn.export_fec_link_prior() {
+                                    *link_prior_close.lock() = Some(prior);
+                                }
                                 context_copy.issue_event(PeerEvent::PeerConnRemoved(
                                     conn.get_conn_info(),
                                 ));
@@ -158,6 +165,7 @@ impl Peer {
         let conns_copy = conns.clone();
         let default_conn_copy = default_conn.clone();
         let data_active_copy = data_active.clone();
+        let link_prior_periodic = link_prior.clone();
         let default_conn_clear_task = AbortOnDropHandle::new(tokio::spawn(async move {
             loop {
                 crate::foundation::time::sleep(Duration::from_secs(5)).await;
@@ -168,6 +176,9 @@ impl Peer {
                 let fast_ping = conns_copy.len() > 1 && active;
                 for conn in conns_copy.iter() {
                     conn.fast_ping.store(fast_ping, Ordering::Relaxed);
+                    if let Some(prior) = conn.export_fec_link_prior() {
+                        *link_prior_periodic.lock() = Some(prior);
+                    }
                 }
             }
         }));
@@ -187,6 +198,7 @@ impl Peer {
             default_conn,
             default_conn_update_lock,
             flow_bindings,
+            link_prior,
             data_active,
             peer_identity_type,
             connection_binding,
@@ -228,6 +240,11 @@ impl Peer {
             *binding = Some(conn_pubkey);
         }
 
+        if self.conns.is_empty()
+            && let Some(prior) = *self.link_prior.lock()
+        {
+            conn.apply_fec_link_prior(prior);
+        }
         conn.start_recv_loop(self.packet_recv_chan.clone()).await;
         conn.start_pingpong();
         self.conns.insert(conn.get_conn_id(), Arc::new(conn));

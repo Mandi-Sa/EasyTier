@@ -43,6 +43,26 @@ where
     output
 }
 
+/// Encode a GF(2^8) linear combination over an arbitrary sparse subset of missing
+/// source symbols keyed by their bit position in a 64-bit NACK bitmap.
+pub(super) fn encode_bitmap_repair<'a, I>(repair: u32, sources: I) -> Vec<u8>
+where
+    I: IntoIterator<Item = (usize, &'a [u8])>,
+    I::IntoIter: Clone,
+{
+    let sources = sources.into_iter();
+    let len = sources.clone().map(|(_, s)| s.len()).max().unwrap_or(0);
+    let mut output = vec![0; len];
+    for (bit_pos, source) in sources {
+        mul_slice_xor(
+            coefficient(repair, bit_pos),
+            source,
+            &mut output[..source.len()],
+        );
+    }
+    output
+}
+
 struct Symbol {
     data: Vec<u8>,
     original: bool,
@@ -284,6 +304,68 @@ impl Decoder {
         for (index, id) in (first..=last).enumerate() {
             let slot = id as usize % RECEIVE_WINDOW;
             let factor = coefficient(repair, index);
+            row.first = row.first.min(self.slots[slot].first.unwrap());
+            if let Some(symbol) = &self.slots[slot].symbol {
+                row.add_data(factor, &symbol.data);
+            } else {
+                row.coefficients[slot] = factor;
+            }
+        }
+        if self.insert(row).and_then(|()| self.recover()).is_err() {
+            self.invalid_equations();
+        }
+    }
+
+    /// Insert a Coded HARQ equation covering the sparse set of source IDs
+    /// indicated by `bitmap` relative to `base_id`.
+    pub fn repair_bitmap(
+        &mut self,
+        base_id: u64,
+        bitmap: u64,
+        repair: u32,
+        data: &[u8],
+        now: Instant,
+    ) {
+        self.expire(now);
+        if bitmap.count_ones() < 2
+            || data.len() < PEER_MANAGER_HEADER_SIZE + 2
+            || data.len() > self.max_symbol_len
+        {
+            return;
+        }
+        let highest_bit = 63 - bitmap.leading_zeros();
+        let Some(last) = base_id.checked_add(highest_bit as u64) else {
+            return;
+        };
+        if !self.advance(last)
+            || base_id
+                < self
+                    .highest
+                    .unwrap()
+                    .saturating_sub((RECEIVE_WINDOW - 1) as u64)
+        {
+            return;
+        }
+        let mut mask = bitmap;
+        while mask != 0 {
+            let bit = mask.trailing_zeros() as u64;
+            mask &= mask - 1;
+            if self.slot(base_id + bit, now).is_none() {
+                return;
+            }
+        }
+        let mut row = Row {
+            coefficients: [0; RECEIVE_WINDOW],
+            data: data.to_vec(),
+            first: now,
+        };
+        let mut mask = bitmap;
+        while mask != 0 {
+            let bit = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let id = base_id + bit as u64;
+            let slot = id as usize % RECEIVE_WINDOW;
+            let factor = coefficient(repair, bit);
             row.first = row.first.min(self.slots[slot].first.unwrap());
             if let Some(symbol) = &self.slots[slot].symbol {
                 row.add_data(factor, &symbol.data);

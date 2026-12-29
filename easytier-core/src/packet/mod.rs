@@ -128,6 +128,7 @@ pub(crate) const FEC_SOURCE_KIND: u8 = 0x40;
 pub(crate) const FEC_RETX_SOURCE_KIND: u8 = 0x41;
 pub(crate) const FEC_REPAIR_KIND: u8 = 0x80;
 pub(crate) const FEC_NACK_KIND: u8 = 0xc0;
+pub(crate) const FEC_CODED_HARQ_KIND: u8 = 0xc1;
 pub(crate) const FEC_KIND_MASK: u8 = 0xc0;
 
 bitflags::bitflags! {

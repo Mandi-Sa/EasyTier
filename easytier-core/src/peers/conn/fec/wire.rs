@@ -1,9 +1,9 @@
 use bytes::BytesMut;
 
 use crate::packet::{
-    FEC_KIND_MASK as KIND_MASK, FEC_NACK_KIND as NACK, FEC_REPAIR_KIND as REPAIR,
-    FEC_RETX_SOURCE_KIND as RETX_SOURCE, FEC_SOURCE_KIND as SOURCE, PEER_MANAGER_HEADER_SIZE,
-    PacketType, UDP_TUNNEL_HEADER_SIZE, ZCPacket, ZCPacketType,
+    FEC_CODED_HARQ_KIND as CODED_HARQ, FEC_KIND_MASK as KIND_MASK, FEC_NACK_KIND as NACK,
+    FEC_REPAIR_KIND as REPAIR, FEC_RETX_SOURCE_KIND as RETX_SOURCE, FEC_SOURCE_KIND as SOURCE,
+    PEER_MANAGER_HEADER_SIZE, PacketType, UDP_TUNNEL_HEADER_SIZE, ZCPacket, ZCPacketType,
 };
 
 use super::codec::WINDOW;
@@ -12,6 +12,8 @@ const KIND_OFFSET: usize = 8;
 pub(super) const SOURCE_HEADER_SIZE: usize = 9;
 pub(super) const REPAIR_HEADER_SIZE: usize = 14;
 pub(super) const NACK_FRAME_SIZE: usize = 18;
+pub(super) const CODED_HARQ_HEADER_SIZE: usize = 22;
+pub(super) const CODED_HARQ_EXTRA_HEADER: usize = CODED_HARQ_HEADER_SIZE - REPAIR_HEADER_SIZE;
 // Keep native TUN reservation tied to the largest expansion of a peer packet.
 const _: () = assert!(REPAIR_HEADER_SIZE + 2 == crate::packet::FEC_MAX_OVERHEAD);
 
@@ -22,6 +24,7 @@ pub(super) enum FrameKind {
     RetxSource,
     Repair,
     Nack,
+    CodedHarq,
     Invalid,
 }
 
@@ -45,6 +48,7 @@ pub(super) fn classify(packet: &ZCPacket) -> FrameKind {
         SOURCE if kind == RETX_SOURCE => FrameKind::RetxSource,
         REPAIR => FrameKind::Repair,
         NACK if kind == NACK => FrameKind::Nack,
+        NACK if kind == CODED_HARQ => FrameKind::CodedHarq,
         _ => FrameKind::Invalid,
     }
 }
@@ -124,6 +128,48 @@ pub(super) fn wrap_repair(first: u64, count: usize, repair: u32, symbol: &[u8]) 
     data.extend_from_slice(&repair.to_le_bytes());
     data.extend_from_slice(symbol);
     wrap(&data)
+}
+
+pub(super) fn wrap_coded_harq(
+    base_id: u64,
+    bitmap: u64,
+    repair: u32,
+    symbol: &[u8],
+) -> ZCPacket {
+    let mut data = Vec::with_capacity(CODED_HARQ_HEADER_SIZE + symbol.len());
+    data.extend_from_slice(&base_id.to_le_bytes());
+    data.push(CODED_HARQ);
+    data.push(0);
+    data.extend_from_slice(&bitmap.to_le_bytes());
+    data.extend_from_slice(&repair.to_le_bytes());
+    data.extend_from_slice(symbol);
+    wrap(&data)
+}
+
+pub(super) fn parse_coded_harq(
+    packet: &ZCPacket,
+    max_symbol_len: usize,
+) -> Option<(u64, u64, u32, &[u8])> {
+    if classify(packet) != FrameKind::CodedHarq {
+        return None;
+    }
+    let data = packet.tunnel_payload();
+    if data.len() < CODED_HARQ_HEADER_SIZE + PEER_MANAGER_HEADER_SIZE + 2 || data[9] != 0 {
+        return None;
+    }
+    let base_id = u64::from_le_bytes(data[..8].try_into().ok()?);
+    let bitmap = u64::from_le_bytes(data[10..18].try_into().ok()?);
+    let repair = u32::from_le_bytes(data[18..22].try_into().ok()?);
+    let symbol = &data[CODED_HARQ_HEADER_SIZE..];
+    if base_id == u64::MAX
+        || bitmap.count_ones() < 2
+        || symbol.len() > max_symbol_len
+    {
+        return None;
+    }
+    let highest_bit = 63 - bitmap.leading_zeros();
+    base_id.checked_add(highest_bit as u64)?;
+    Some((base_id, bitmap, repair, symbol))
 }
 
 fn parse_source_inner(
@@ -383,7 +429,17 @@ mod tests {
         short.pop();
         assert!(parse_nack(&wrap(&short)).is_none());
         let mut bad_kind = frame.tunnel_payload().to_vec();
-        bad_kind[KIND_OFFSET] = NACK | 1;
+        bad_kind[KIND_OFFSET] = NACK | 2;
         assert_eq!(classify(&wrap(&bad_kind)), FrameKind::Invalid);
+
+        let sym = vec![0x55u8; PEER_MANAGER_HEADER_SIZE + 6];
+        let coded = wrap_coded_harq(100, 0b1011, 7, &sym);
+        assert_eq!(classify(&coded), FrameKind::CodedHarq);
+        assert!(!coded.is_lossy());
+        assert_eq!(
+            parse_coded_harq(&coded, 1400),
+            Some((100, 0b1011, 7, sym.as_slice()))
+        );
+        assert!(parse_coded_harq(&wrap_coded_harq(100, 0b1, 7, &sym), 1400).is_none());
     }
 }

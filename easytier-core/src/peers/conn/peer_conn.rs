@@ -588,6 +588,18 @@ impl PeerConn {
         self.close_event_notifier.is_closed() || self.session_retired()
     }
 
+    pub(super) fn apply_fec_link_prior(&self, prior: fec::PeerLinkPrior) {
+        if let Some(fec) = &self.fec {
+            fec.apply_link_prior(prior, crate::foundation::time::Instant::now());
+        }
+    }
+
+    pub(super) fn export_fec_link_prior(&self) -> Option<fec::PeerLinkPrior> {
+        self.fec
+            .as_ref()
+            .and_then(|fec| fec.export_link_prior(crate::foundation::time::Instant::now()))
+    }
+
     fn session_retired(&self) -> bool {
         self.session_filter
             .session

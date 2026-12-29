@@ -73,6 +73,17 @@ enum GuardState {
     },
 }
 
+/// Decaying peer-level link prior shared across reconnects (120s TTL).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PeerLinkPrior {
+    pub wire_loss_pct: u8,
+    pub max_burst_loss: u8,
+    pub min_rtt_ms: u32,
+    pub updated_at: Instant,
+}
+
+const LINK_PRIOR_TTL: Duration = Duration::from_secs(120);
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RemoteFeedback {
     pub wire_loss_pct: u8,
@@ -1101,6 +1112,57 @@ impl PeerConnFec {
         }
     }
 
+    pub(crate) fn apply_link_prior(&self, prior: PeerLinkPrior, now: Instant) {
+        let age = now.saturating_duration_since(prior.updated_at);
+        if age >= LINK_PRIOR_TTL {
+            return;
+        }
+        let weight_num = LINK_PRIOR_TTL.saturating_sub(age).as_millis() as u64;
+        let weight_den = LINK_PRIOR_TTL.as_millis().max(1) as u64;
+        let decayed_loss = ((prior.wire_loss_pct as u64) * weight_num / weight_den).min(100) as u32;
+        let decayed_burst = ((prior.max_burst_loss as u64) * weight_num / weight_den).min(255) as u32;
+        let mut state = self.state.lock();
+        if state.last_feedback_at.is_some() {
+            return;
+        }
+        if prior.min_rtt_ms > 0 && state.min_rtt_ms == 0 {
+            state.min_rtt_ms = prior.min_rtt_ms;
+            state.min_rtt_updated_at = Some(now);
+        }
+        drop(state);
+        if decayed_loss > 0 {
+            let _ = self.loss_rate_pct.compare_exchange(
+                0,
+                decayed_loss,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+            self.confirmed_clean.store(false, Ordering::Relaxed);
+        }
+        if decayed_burst > 0 {
+            self.max_burst_loss.fetch_max(decayed_burst, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn export_link_prior(&self, now: Instant) -> Option<PeerLinkPrior> {
+        let state = self.state.lock();
+        if state.phase != Phase::Active || state.last_feedback_at.is_none() {
+            return None;
+        }
+        let wire_loss_pct = state
+            .prev_feedback
+            .map(|(w, _, _)| w)
+            .unwrap_or_else(|| self.loss_rate_pct.load(Ordering::Relaxed).min(100) as u8);
+        let max_burst_loss = self.max_burst_loss.load(Ordering::Relaxed).min(255) as u8;
+        let min_rtt_ms = state.min_rtt_ms;
+        Some(PeerLinkPrior {
+            wire_loss_pct,
+            max_burst_loss,
+            min_rtt_ms,
+            updated_at: now,
+        })
+    }
+
     pub(crate) fn record_ping_owd(&self, tx_ts_ms: u32, rx_now_ms: u32, now: Instant) {
         let mut state = self.state.lock();
         if state.phase != Phase::Active {
@@ -1716,7 +1778,8 @@ impl PeerConnFec {
         let kind = wire::classify(&packet);
         if kind == wire::FrameKind::Invalid
             || (kind == wire::FrameKind::Nack && !state.harq_enabled)
-            || (kind == wire::FrameKind::RetxSource && !state.v2_enabled)
+            || ((kind == wire::FrameKind::RetxSource || kind == wire::FrameKind::CodedHarq)
+                && !state.v2_enabled)
         {
             state.stats.invalid_packets += 1;
             return None;
@@ -1819,6 +1882,23 @@ impl PeerConnFec {
                 state.stats.duplicates += 1;
                 None
             }
+        } else if kind == wire::FrameKind::CodedHarq {
+            let Some((base_id, bitmap, repair, symbol)) =
+                wire::parse_coded_harq(&packet, MAX_SYMBOL_SIZE)
+            else {
+                state.stats.invalid_packets += 1;
+                return None;
+            };
+            let wire_bytes = packet.tunnel_payload().len() as u64;
+            state.stats.rx_repairs += 1;
+            if let Some(metrics) = &state.metrics {
+                metrics.rx_repairs.inc();
+                metrics.rx_repair_bytes.add(wire_bytes);
+            }
+            // Coded HARQ repairs are selective retransmissions, so do NOT count them
+            // in raw wire loss accounting (avoids biasing wire loss downward).
+            rx.decoder.repair_bitmap(base_id, bitmap, repair, symbol, now);
+            None
         } else {
             let Some((first, count, repair, symbol)) = wire::parse_repair(&packet, MAX_SYMBOL_SIZE)
             else {

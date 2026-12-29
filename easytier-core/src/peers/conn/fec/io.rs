@@ -9,13 +9,118 @@ use tokio::task::JoinHandle;
 
 use crate::{
     foundation::time::{Duration, Instant, sleep_until, timeout},
-    packet::ZCPacket,
+    packet::{
+        PacketType, ZCPacket,
+        ip::{IP_PROTO_ICMP, IP_PROTO_ICMPV6, IP_PROTO_TCP, IP_PROTO_UDP, parse_ip_packet},
+    },
     tunnel::{
         StreamItem, Tunnel, TunnelError, ZCPacketSink, ZCPacketStream,
         filter::TunnelFilter,
         mpsc::{MpscTunnelReceiver, MpscTunnelSender},
     },
 };
+
+const FLOW_CLASS_SLOTS: usize = 64;
+const FLOW_CLASS_WINDOW: Duration = Duration::from_millis(250);
+const CRITICAL_SMALL_PAYLOAD_MAX: usize = 256;
+
+#[derive(Clone, Copy)]
+struct FlowRateSlot {
+    hash: u64,
+    win_start: Instant,
+    pkts: u16,
+}
+
+/// Zero-allocation plaintext packet classifier inspected before compression/encryption.
+/// Identifies latency-critical control/interactive traffic (TCP SYN/FIN/RST, ICMP,
+/// DNS, SSH/RPC small sparse flows) while keeping pure TCP ACKs and sustained bulk
+/// streams in the normal sliding-window RLNC path.
+struct OutboundClassifier {
+    slots: [Option<FlowRateSlot>; FLOW_CLASS_SLOTS],
+}
+
+impl OutboundClassifier {
+    fn new() -> Self {
+        Self {
+            slots: [None; FLOW_CLASS_SLOTS],
+        }
+    }
+
+    fn is_critical_interactive(&mut self, packet: &ZCPacket, now: Instant) -> bool {
+        let Some(hdr) = packet.peer_manager_header() else {
+            return false;
+        };
+        if hdr.packet_type != PacketType::Data as u8 {
+            return false;
+        }
+        let payload = packet.payload();
+        let Some(ip) = parse_ip_packet(payload) else {
+            return false;
+        };
+        if ip.is_fragment || !ip.has_valid_length {
+            return false;
+        }
+        match ip.protocol {
+            IP_PROTO_ICMP | IP_PROTO_ICMPV6 => payload.len() <= CRITICAL_SMALL_PAYLOAD_MAX,
+            IP_PROTO_TCP => {
+                if ip.transport_payload.len() < 20 {
+                    return false;
+                }
+                let doff = ((ip.transport_payload[12] >> 4) as usize) * 4;
+                if doff < 20 || doff > ip.transport_payload.len() {
+                    return false;
+                }
+                let flags = ip.transport_payload[13];
+                let syn_fin_rst = (flags & 0x07) != 0;
+                if syn_fin_rst {
+                    return true;
+                }
+                let tcp_data_len = ip.transport_payload.len() - doff;
+                if tcp_data_len == 0 {
+                    // Pure TCP ACK: let normal batch/ACK coalescing handle it.
+                    return false;
+                }
+                if payload.len() > CRITICAL_SMALL_PAYLOAD_MAX {
+                    self.record_flow(packet, now);
+                    return false;
+                }
+                self.record_flow(packet, now) <= 8
+            }
+            IP_PROTO_UDP => {
+                if payload.len() > CRITICAL_SMALL_PAYLOAD_MAX {
+                    self.record_flow(packet, now);
+                    return false;
+                }
+                self.record_flow(packet, now) <= 8
+            }
+            _ => false,
+        }
+    }
+
+    fn record_flow(&mut self, packet: &ZCPacket, now: Instant) -> u16 {
+        let Some(hash) = packet.flow_hash.map(|h| h.as_u64()) else {
+            return 1;
+        };
+        let idx = (hash as usize) % FLOW_CLASS_SLOTS;
+        match &mut self.slots[idx] {
+            Some(slot)
+                if slot.hash == hash
+                    && now.saturating_duration_since(slot.win_start) < FLOW_CLASS_WINDOW =>
+            {
+                slot.pkts = slot.pkts.saturating_add(1);
+                slot.pkts
+            }
+            slot => {
+                *slot = Some(FlowRateSlot {
+                    hash,
+                    win_start: now,
+                    pkts: 1,
+                });
+                1
+            }
+        }
+    }
+}
 
 use super::{PeerConnFec, Phase, send::Tx, wire};
 
@@ -150,6 +255,7 @@ async fn writer<F: TunnelFilter + 'static>(
 ) {
     let _close = CloseOnDrop(fec.clone());
     let mut tx = Tx::new(fec.max_symbol_size());
+    let mut classifier = OutboundClassifier::new();
     let result: Result<(), TunnelError> = async {
         loop {
             let phase = fec.state.lock().phase;
@@ -184,16 +290,16 @@ async fn writer<F: TunnelFilter + 'static>(
                     for nack in fec.take_due_nacks(now) {
                         write_one(&mut sink, nack, &fec, &mut tx).await?;
                     }
-                    for retx in tx.take_retransmits(now) {
-                        let bytes = retx.tunnel_payload().len() as u64;
-                        write_one(&mut sink, retx, &fec, &mut tx).await?;
-                        let mut state = fec.state.lock();
-                        state.stats.tx_repairs += 1;
-                        state.stats.tx_repair_bytes += bytes;
-                        if let Some(metrics) = &state.metrics {
-                            metrics.tx_repairs.inc();
-                            metrics.tx_repair_bytes.add(bytes);
-                        }
+                }
+                for retx in tx.take_retransmits(now) {
+                    let bytes = retx.tunnel_payload().len() as u64;
+                    write_one(&mut sink, retx, &fec, &mut tx).await?;
+                    let mut state = fec.state.lock();
+                    state.stats.tx_repairs += 1;
+                    state.stats.tx_repair_bytes += bytes;
+                    if let Some(metrics) = &state.metrics {
+                        metrics.tx_repairs.inc();
+                        metrics.tx_repair_bytes.add(bytes);
                     }
                 }
                 if tx.repairs_due(now) {
@@ -220,6 +326,8 @@ async fn writer<F: TunnelFilter + 'static>(
                     None => return Ok(()),
                 },
             };
+            let pre_send_now = Instant::now();
+            let critical_interactive = classifier.is_critical_interactive(&packet, pre_send_now);
             let Some(packet) = filter.before_send(packet) else {
                 continue;
             };
@@ -229,7 +337,7 @@ async fn writer<F: TunnelFilter + 'static>(
                 let bytes = frame.tunnel_payload().len() as u64;
                 write_one(&mut sink, frame, &fec, &mut tx).await?;
                 let accepted_at = Instant::now();
-                tx.accepted(id, packet.tunnel_payload(), accepted_at);
+                tx.accepted_classified(id, packet.tunnel_payload(), critical_interactive, accepted_at);
                 let mut state = fec.state.lock();
                 state.stats.tx_sources += 1;
                 state.stats.tx_source_bytes += bytes;
