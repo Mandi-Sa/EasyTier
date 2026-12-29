@@ -81,6 +81,7 @@ const DEFAULT_MAX_CONSECUTIVE_PING_LOSS: u32 = 5;
 // unprotected ping drops happen routinely by chance; 15 cuts false disconnects
 // while still detecting a genuinely dead peer in ~15s.
 const FEC_ACTIVE_MAX_CONSECUTIVE_PING_LOSS: u32 = 15;
+const FEC_EXTREME_LOSS_MAX_CONSECUTIVE_PING_LOSS: u32 = 25;
 // Keep probing at least every 2s while FEC is active so adaptive redundancy
 // observes raw loss promptly instead of stalling at 32s backoff.
 const FEC_ACTIVE_MAX_PING_INTERVAL: Duration = Duration::from_secs(2);
@@ -335,8 +336,12 @@ impl PeerConnPinger {
     }
 
     fn max_consecutive_loss(&self) -> u32 {
-        if self.fec.as_ref().is_some_and(|fec| fec.is_active()) {
-            FEC_ACTIVE_MAX_CONSECUTIVE_PING_LOSS
+        if let Some(fec) = self.fec.as_ref().filter(|fec| fec.is_active()) {
+            if fec.loss_rate_pct() >= 45 {
+                FEC_EXTREME_LOSS_MAX_CONSECUTIVE_PING_LOSS
+            } else {
+                FEC_ACTIVE_MAX_CONSECUTIVE_PING_LOSS
+            }
         } else {
             DEFAULT_MAX_CONSECUTIVE_PING_LOSS
         }
@@ -366,6 +371,17 @@ impl PeerConnPinger {
         receiver: &mut broadcast::Receiver<ZCPacket>,
         seq: u32,
         liveness_token: Option<u8>,
+    ) -> Result<PingResponse, Error> {
+        self.do_pingpong_with_timeout(receiver, seq, liveness_token, Duration::from_secs(2))
+            .await
+    }
+
+    async fn do_pingpong_with_timeout(
+        &self,
+        receiver: &mut broadcast::Receiver<ZCPacket>,
+        seq: u32,
+        liveness_token: Option<u8>,
+        wait_timeout: Duration,
     ) -> Result<PingResponse, Error> {
         let now = Instant::now();
         let include_v2_ts = self.fec.as_ref().is_some_and(|fec| fec.v2_enabled());
@@ -398,7 +414,7 @@ impl PeerConnPinger {
                 }
             }
         };
-        let resp = timeout(Duration::from_secs(2), async {
+        let resp = timeout(wait_timeout, async {
             if let Some(token) = liveness_token {
                 tokio::select! {
                     ret = wait_for_pong => ret.map(|fb| PingResponse::Pong(now.elapsed().as_micros(), fb)),
@@ -515,9 +531,58 @@ impl PeerConnPinger {
                 if let Ok(PingResponse::Pong(_, Some(fb))) = &ret {
                     fec.apply_remote_feedback_v2(*fb, now);
                 } else {
+                    fec.on_probe_ping_timeout(now);
                     let recent_loss =
                         (fec_loss_window.get_latency_us::<f64>() * 100.0).round() as u32;
                     fec.set_ping_loss_rate_pct(recent_loss, now);
+                }
+
+                // While active policer identification (ProbingPolicer) is running, drive
+                // up to 3 bounded RTT-scaled fast feedback rounds (~220-380ms each) so
+                // 0%-bulk-FEC verification finishes in ~450-800ms instead of 2+ seconds.
+                for _ in 0..3 {
+                    let Some(probe_wait) = fec.policer_probe_delay() else {
+                        break;
+                    };
+                    crate::foundation::time::sleep(probe_wait).await;
+                    if fec.policer_probe_delay().is_none() {
+                        break;
+                    }
+                    let mut probe_rx = self.ctrl_sender.subscribe();
+                    let probe_ret = self
+                        .do_pingpong_with_timeout(
+                            &mut probe_rx,
+                            req_seq,
+                            None,
+                            fec.policer_probe_timeout(),
+                        )
+                        .await;
+                    req_seq = req_seq.wrapping_add(1);
+                    let probe_now = Instant::now();
+                    match probe_ret {
+                        Ok(PingResponse::Pong(lat, Some(fb))) => {
+                            let rtt_us = lat as u32;
+                            self.latency_stats.record_latency(rtt_us);
+                            let max_delay_us = queue_delay_estimate.record(probe_now, rtt_us);
+                            self.sink.set_max_queue_delay_us(max_delay_us);
+                            fec.update_rtt_estimate(
+                                queue_delay_estimate.srtt_us(),
+                                queue_delay_estimate.rttvar_us(),
+                                queue_delay_estimate.baseline_us(),
+                                rtt_us,
+                            );
+                            fec.apply_remote_feedback_v2(fb, probe_now);
+                            loss_counter.store(0, Ordering::Relaxed);
+                        }
+                        Ok(_) => {
+                            fec.on_probe_ping_timeout(probe_now);
+                        }
+                        Err(_) => {
+                            if fec.on_probe_ping_timeout(probe_now) {
+                                break;
+                            }
+                        }
+                    }
                 }
             }
 

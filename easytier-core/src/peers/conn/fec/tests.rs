@@ -661,12 +661,12 @@ fn closed_loop_feedback_adjusts_headroom_and_falls_back_when_idle() {
     // Residual loss boosts headroom gently without exploding p/(1-p).
     fec.apply_remote_feedback(30, 5, t0);
     assert_eq!(fec.loss_rate_pct(), 35);
-    // Clean feedback decays headroom smoothly by 3% per report.
+    // Clean feedback decays headroom smoothly by 2% per report.
     fec.apply_remote_feedback(30, 0, t0 + Duration::from_secs(1));
-    assert_eq!(fec.loss_rate_pct(), 32);
+    assert_eq!(fec.loss_rate_pct(), 33);
     // Fresh feedback suppresses stale ping loss updates.
     fec.set_ping_loss_rate_pct(80, t0 + Duration::from_secs(3));
-    assert_eq!(fec.loss_rate_pct(), 32);
+    assert_eq!(fec.loss_rate_pct(), 33);
     // After 15s idle fallback window, ping loss resumes control.
     fec.set_ping_loss_rate_pct(12, t0 + Duration::from_secs(17));
     assert_eq!(fec.loss_rate_pct(), 12);
@@ -927,7 +927,7 @@ fn rx_loss_tracker_uses_fresh_bulk_bucket_without_stale_pre_probe_smearing() {
     for id in 0..200u64 {
         if id % 5 >= 2 {
             delivered.insert(id);
-            tracker.on_source_sized(id, 1300, t0 + Duration::from_millis(500), &delivered, codec::RECOVERY_LIFETIME, false);
+            tracker.on_source_sized(id, 1300, t0 + Duration::from_millis(650), &delivered, codec::RECOVERY_LIFETIME, false);
         }
     }
     let pre = tracker
@@ -1483,6 +1483,141 @@ fn coded_harq_chunks_large_24_packet_nack_burst_without_panicking() {
         recovered.insert(id, peer.to_vec());
     }
     assert_eq!(recovered.len(), 24);
+}
+
+#[test]
+fn fast_probe_bucket_soft_qos_route_shift_and_timeout_fail_open() {
+    use super::{DeliveryWindow, RxLossTracker};
+    let t0 = Instant::now();
+
+    // 1. Fast-probe delta bucket isolates [250ms, 500ms] post-probe traffic cleanly.
+    let mut delivered = DeliveryWindow::new();
+    let mut tracker = RxLossTracker::new(t0);
+    for id in 0..80u64 {
+        if id % 2 == 0 {
+            delivered.insert(id);
+            tracker.on_source_sized(id, 1300, t0 + Duration::from_millis(200), &delivered, codec::RECOVERY_LIFETIME, false);
+        }
+    }
+    // Round 1 drain snap resets since_last_snap at +250ms.
+    let r1 = tracker
+        .snapshot_v2(t0 + Duration::from_millis(250), &delivered, codec::RECOVERY_LIFETIME, 0)
+        .unwrap();
+    assert!((48..=52).contains(&r1.wire_loss_pct));
+    // Post-probe packets between +250ms and +500ms have only 10% loss.
+    for id in 80..140u64 {
+        if id % 10 != 0 {
+            delivered.insert(id);
+            tracker.on_source_sized(id, 1300, t0 + Duration::from_millis(600), &delivered, codec::RECOVERY_LIFETIME, false);
+        }
+    }
+    let r2 = tracker
+        .snapshot_v2(t0 + Duration::from_millis(650), &delivered, codec::RECOVERY_LIFETIME, 0)
+        .unwrap();
+    assert!((8..=12).contains(&r2.wire_loss_pct));
+
+    let make_v2 = || {
+        let fec = PeerConnFec::new(
+            &Flags {
+                enable_udp_fec: true,
+                ..Default::default()
+            },
+            None,
+        );
+        fec.set_remote_features(&[
+            FEATURE.to_owned(),
+            super::FEEDBACK_FEATURE.to_owned(),
+            super::HARQ_FEATURE.to_owned(),
+            super::V2_FEATURE.to_owned(),
+        ]);
+        fec.set_tx_pps(220);
+        fec.update_rtt_estimate(125_000, 10_000, 120_000, 125_000);
+        fec
+    };
+
+    // 2. Soft-QoS (55% pre-probe -> 35% post-probe, -20pp / -36% rel) must enter
+    // PolicerGuarded with Shannon-aware cap (~70%, strictly above 54% capacity) and
+    // escape immediately if an exogenous wave jumps to 55%+.
+    let fec_soft = make_v2();
+    fec_soft.apply_remote_feedback_v2(
+        super::RemoteFeedback { wire_loss_pct: 35, residual_loss_pct: 4, max_burst_loss: 3, owd_queue_ms: 8, rx_rate_8k: 120, has_v2: true },
+        t0,
+    );
+    fec_soft.apply_remote_feedback_v2(
+        super::RemoteFeedback { wire_loss_pct: 55, residual_loss_pct: 12, max_burst_loss: 4, owd_queue_ms: 10, rx_rate_8k: 110, has_v2: true },
+        t0 + Duration::from_secs(1),
+    );
+    assert!(fec_soft.policer_probe_delay().is_some());
+    fec_soft.apply_remote_feedback_v2(
+        super::RemoteFeedback { wire_loss_pct: 40, residual_loss_pct: 10, max_burst_loss: 3, owd_queue_ms: 6, rx_rate_8k: 95, has_v2: true },
+        t0 + Duration::from_millis(1260),
+    );
+    fec_soft.apply_remote_feedback_v2(
+        super::RemoteFeedback { wire_loss_pct: 35, residual_loss_pct: 8, max_burst_loss: 2, owd_queue_ms: 5, rx_rate_8k: 95, has_v2: true },
+        t0 + Duration::from_millis(1520),
+    );
+    assert!(fec_soft.congestion_guarded());
+    assert!((65..=75).contains(&fec_soft.bulk_fec_cap_pct()));
+    // Mild policer-cliff bump (+15pp) while rx_rate stays high must NOT break PolicerGuarded.
+    fec_soft.apply_remote_feedback_v2(
+        super::RemoteFeedback { wire_loss_pct: 50, residual_loss_pct: 16, max_burst_loss: 4, owd_queue_ms: 6, rx_rate_8k: 105, has_v2: true },
+        t0 + Duration::from_millis(2520),
+    );
+    assert!(fec_soft.congestion_guarded());
+    assert!(fec_soft.policer_probe_delay().is_none());
+    // Genuine extreme wave surge (+25pp to 60%) with falling rx_rate triggers re-probe.
+    fec_soft.apply_remote_feedback_v2(
+        super::RemoteFeedback { wire_loss_pct: 60, residual_loss_pct: 24, max_burst_loss: 5, owd_queue_ms: 6, rx_rate_8k: 55, has_v2: true },
+        t0 + Duration::from_millis(3520),
+    );
+    assert!(fec_soft.policer_probe_delay().is_some());
+
+    // 3. Route-shift (+115ms OWD + 45% exogenous loss): ExogenousVerified must NOT
+    // re-enter ProbingPolicer on the already-verified shifted OWD baseline.
+    let fec_shift = make_v2();
+    fec_shift.apply_remote_feedback_v2(
+        super::RemoteFeedback { wire_loss_pct: 15, residual_loss_pct: 1, max_burst_loss: 1, owd_queue_ms: 5, rx_rate_8k: 300, has_v2: true },
+        t0,
+    );
+    fec_shift.apply_remote_feedback_v2(
+        super::RemoteFeedback { wire_loss_pct: 45, residual_loss_pct: 12, max_burst_loss: 4, owd_queue_ms: 115, rx_rate_8k: 180, has_v2: true },
+        t0 + Duration::from_secs(1),
+    );
+    assert!(fec_shift.policer_probe_delay().is_some());
+    fec_shift.apply_remote_feedback_v2(
+        super::RemoteFeedback { wire_loss_pct: 45, residual_loss_pct: 20, max_burst_loss: 4, owd_queue_ms: 115, rx_rate_8k: 140, has_v2: true },
+        t0 + Duration::from_millis(1260),
+    );
+    fec_shift.apply_remote_feedback_v2(
+        super::RemoteFeedback { wire_loss_pct: 44, residual_loss_pct: 22, max_burst_loss: 4, owd_queue_ms: 115, rx_rate_8k: 130, has_v2: true },
+        t0 + Duration::from_millis(1520),
+    );
+    assert!(!fec_shift.congestion_guarded());
+    // Subsequent ticks on the SAME shifted +115ms OWD baseline must stay ExogenousVerified!
+    for sec in 2..=5u64 {
+        fec_shift.apply_remote_feedback_v2(
+            super::RemoteFeedback { wire_loss_pct: 45, residual_loss_pct: 3, max_burst_loss: 4, owd_queue_ms: 115, rx_rate_8k: 260, has_v2: true },
+            t0 + Duration::from_secs(sec),
+        );
+        assert!(!fec_shift.congestion_guarded(), "looped back at sec {sec}");
+    }
+
+    // 4. Probe ping timeout fail-open: if pings time out past max probe residence,
+    // immediately exit 0% bulk FEC into ExogenousVerified.
+    let fec_to = make_v2();
+    fec_to.apply_remote_feedback_v2(
+        super::RemoteFeedback { wire_loss_pct: 20, residual_loss_pct: 2, max_burst_loss: 2, owd_queue_ms: 5, rx_rate_8k: 300, has_v2: true },
+        t0,
+    );
+    fec_to.apply_remote_feedback_v2(
+        super::RemoteFeedback { wire_loss_pct: 58, residual_loss_pct: 18, max_burst_loss: 5, owd_queue_ms: 6, rx_rate_8k: 120, has_v2: true },
+        t0 + Duration::from_secs(1),
+    );
+    assert!(fec_to.policer_probe_delay().is_some());
+    assert!(!fec_to.on_probe_ping_timeout(t0 + Duration::from_millis(1400)));
+    assert!(fec_to.on_probe_ping_timeout(t0 + Duration::from_millis(2100)));
+    assert!(!fec_to.congestion_guarded());
+    assert_eq!(fec_to.bulk_fec_cap_pct(), super::UNBOUNDED_BULK_FEC_CAP_PCT);
 }
 
 #[test]
