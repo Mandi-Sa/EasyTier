@@ -45,30 +45,35 @@ const OWD_BUCKET_DURATION: Duration = Duration::from_secs(30);
 const OWD_BUCKETS: usize = 4;
 const CLEAN_NACK_QUIET_WINDOW: Duration = Duration::from_secs(6);
 const MIN_RTT_REANCHOR_WINDOW: Duration = Duration::from_secs(10);
-const UNBOUNDED_BULK_FEC_CAP_PCT: u32 = 200;
+const UNBOUNDED_BULK_FEC_CAP_PCT: u32 = 250;
 
 /// Active policer system-identification state machine (adapted from tcp_elastic_fec
 /// EFEC_GUARD and upgraded with dual-ended exact one-way wire loss & delivery rate).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GuardState {
     Normal,
-    /// Temporarily drop bulk FEC to 0% for 2 feedback rounds to separate drop
-    /// policers (loss collapses) from exogenous backbone loss (loss persists).
+    /// Temporarily drop bulk FEC to 0% for 2 RTT-scaled feedback rounds (with a
+    /// bounded wall-clock fail-open ceiling) to separate drop policers from
+    /// exogenous backbone loss.
     ProbingPolicer {
         pre_probe_loss: u8,
         rounds: u8,
+        started_at: Instant,
     },
     /// Confirmed drop policer or deep standing queue: bound bulk FEC to `bulk_cap_pct`
-    /// (0% for clean policers, or conservative exogenous floor for mixed policer+loss)
-    /// with exponential re-probe backoff.
+    /// (0% for clean policers, or Shannon-aware exogenous floor for mixed Soft-QoS)
+    /// with exponential re-probe backoff and wave-surge escape.
     PolicerGuarded {
         bulk_cap_pct: u32,
+        guarded_exog_loss: u8,
         backoff_rounds: u8,
         rounds_in_guard: u8,
     },
-    /// Downward 0%-FEC probe confirmed exogenous wire loss; allow full adaptive RLNC.
+    /// Downward probe confirmed exogenous wire loss on the current RTT/OWD regime;
+    /// allow full adaptive RLNC without looping on shifted route baselines.
     ExogenousVerified {
         verified_loss: u8,
+        verified_owd_ms: u32,
         rounds_left: u8,
     },
 }
@@ -395,8 +400,10 @@ struct LossBucket {
 struct RxLossTracker {
     prev: LossBucket,
     curr: LossBucket,
+    since_last_snap: LossBucket,
     prev_started: Option<Instant>,
     bucket_started: Instant,
+    last_snapshot_at: Option<Instant>,
     max_source_id: Option<u64>,
     seen_source_wire: DeliveryWindow,
     seen_repair_wire: SeenRepairWindow,
@@ -409,8 +416,10 @@ impl RxLossTracker {
         Self {
             prev: LossBucket::default(),
             curr: LossBucket::default(),
+            since_last_snap: LossBucket::default(),
             prev_started: None,
             bucket_started: now,
+            last_snapshot_at: None,
             max_source_id: None,
             seen_source_wire: DeliveryWindow::new(),
             seen_repair_wire: SeenRepairWindow::new(),
@@ -451,8 +460,10 @@ impl RxLossTracker {
             }
             self.pending_audit.pop_front();
             self.curr.audited_sources += 1;
+            self.since_last_snap.audited_sources += 1;
             if !delivered.contains(id) {
                 self.curr.missed_sources += 1;
+                self.since_last_snap.missed_sources += 1;
             }
             // Measure consecutive raw wire erasures after reordering grace so
             // out-of-order arrivals never fabricate fake burst lengths.
@@ -460,6 +471,10 @@ impl RxLossTracker {
                 self.curr_wire_miss_streak = self.curr_wire_miss_streak.saturating_add(1);
                 self.curr.max_burst_loss =
                     self.curr.max_burst_loss.max(self.curr_wire_miss_streak);
+                self.since_last_snap.max_burst_loss = self
+                    .since_last_snap
+                    .max_burst_loss
+                    .max(self.curr_wire_miss_streak);
             } else {
                 self.curr_wire_miss_streak = 0;
             }
@@ -478,12 +493,15 @@ impl RxLossTracker {
             None => {
                 self.max_source_id = Some(id);
                 self.curr.expected_wire += 1;
+                self.since_last_snap.expected_wire += 1;
                 self.push_audit(id, now);
             }
             Some(prev) if id > prev => {
                 let delta = id - prev;
+                let step = delta.min(MAX_WIRE_ID_STEP);
                 self.max_source_id = Some(id);
-                self.curr.expected_wire += delta.min(MAX_WIRE_ID_STEP);
+                self.curr.expected_wire += step;
+                self.since_last_snap.expected_wire += step;
                 let start = if delta > MAX_AUDIT_ID_STEP {
                     id - MAX_AUDIT_ID_STEP + 1
                 } else {
@@ -514,6 +532,9 @@ impl RxLossTracker {
         if self.seen_source_wire.insert(id) {
             self.curr.received_wire += 1;
             self.curr.rx_bytes = self.curr.rx_bytes.saturating_add(wire_bytes);
+            self.since_last_snap.received_wire += 1;
+            self.since_last_snap.rx_bytes =
+                self.since_last_snap.rx_bytes.saturating_add(wire_bytes);
         }
     }
 
@@ -552,16 +573,22 @@ impl RxLossTracker {
                 None => {
                     self.curr.expected_wire += 1;
                     self.curr.received_wire += 1;
+                    self.since_last_snap.expected_wire += 1;
+                    self.since_last_snap.received_wire += 1;
                 }
                 Some(prev_id) => {
                     let forward = repair_id.wrapping_sub(prev_id);
                     if (1..=MAX_WIRE_ID_STEP as u32).contains(&forward) {
                         self.curr.expected_wire += forward as u64;
+                        self.since_last_snap.expected_wire += forward as u64;
                     }
                     self.curr.received_wire += 1;
+                    self.since_last_snap.received_wire += 1;
                 }
             }
             self.curr.rx_bytes = self.curr.rx_bytes.saturating_add(wire_bytes);
+            self.since_last_snap.rx_bytes =
+                self.since_last_snap.rx_bytes.saturating_add(wire_bytes);
         }
     }
 
@@ -591,11 +618,23 @@ impl RxLossTracker {
         owd_queue_ms: u16,
     ) -> Option<RemoteFeedback> {
         self.rotate_and_audit(now, delivered, audit_lifetime);
+        let snap_dt_ms = self
+            .last_snapshot_at
+            .map(|t| now.saturating_duration_since(t).as_millis() as u64);
+        let use_fast_probe = snap_dt_ms.is_some_and(|dt| (180..=600).contains(&dt))
+            && self.since_last_snap.expected_wire >= 24;
         let curr_span_ms = now
             .saturating_duration_since(self.bucket_started)
             .as_millis() as u64;
-        let use_fresh_curr = self.curr.expected_wire >= 48 && curr_span_ms >= 400;
-        let (total_expected, total_received, total_bytes, span_ms) = if use_fresh_curr {
+        let use_fresh_curr = !use_fast_probe && self.curr.expected_wire >= 48 && curr_span_ms >= 400;
+        let (total_expected, total_received, total_bytes, span_ms) = if use_fast_probe {
+            (
+                self.since_last_snap.expected_wire,
+                self.since_last_snap.received_wire,
+                self.since_last_snap.rx_bytes,
+                snap_dt_ms.unwrap_or(250).max(100),
+            )
+        } else if use_fresh_curr {
             (
                 self.curr.expected_wire,
                 self.curr.received_wire,
@@ -619,26 +658,36 @@ impl RxLossTracker {
         let wire_loss_pct = ((total_expected.saturating_sub(total_received)) * 100
             / total_expected)
             .min(100) as u8;
-        let (total_audited, total_missed) = if use_fresh_curr && self.curr.audited_sources >= 32 {
-            (self.curr.audited_sources, self.curr.missed_sources)
-        } else {
-            (
-                self.prev.audited_sources + self.curr.audited_sources,
-                self.prev.missed_sources + self.curr.missed_sources,
-            )
-        };
+        let (total_audited, total_missed) =
+            if use_fast_probe && self.since_last_snap.audited_sources >= 16 {
+                (
+                    self.since_last_snap.audited_sources,
+                    self.since_last_snap.missed_sources,
+                )
+            } else if use_fresh_curr && self.curr.audited_sources >= 32 {
+                (self.curr.audited_sources, self.curr.missed_sources)
+            } else {
+                (
+                    self.prev.audited_sources + self.curr.audited_sources,
+                    self.prev.missed_sources + self.curr.missed_sources,
+                )
+            };
         let residual_loss_pct = if total_audited >= 4 {
             (total_missed * 100 / total_audited).min(100) as u8
         } else {
             0
         };
-        let max_burst_loss = if use_fresh_curr {
+        let max_burst_loss = if use_fast_probe {
+            self.since_last_snap.max_burst_loss
+        } else if use_fresh_curr {
             self.curr.max_burst_loss
         } else {
             self.prev.max_burst_loss.max(self.curr.max_burst_loss)
         };
         let bytes_per_sec = total_bytes.saturating_mul(1000) / span_ms;
         let rx_rate_8k = (bytes_per_sec / 8192).min(u16::MAX as u64) as u16;
+        self.since_last_snap = LossBucket::default();
+        self.last_snapshot_at = Some(now);
         Some(RemoteFeedback {
             wire_loss_pct,
             residual_loss_pct,
@@ -1108,9 +1157,13 @@ impl PeerConnFec {
     pub(super) fn source_lifetime(&self) -> Duration {
         let srtt_ms = self.srtt_ms.load(Ordering::Relaxed);
         if srtt_ms == 0 {
-            Duration::from_millis(160)
+            Duration::from_millis(100)
         } else {
-            Duration::from_millis((srtt_ms.saturating_mul(2)).clamp(160, 600) as u64)
+            // Keep proactive sliding-window coupling strictly sub-RTT (bounded to
+            // [80ms, 110ms], still covering intra-flight 65ms geometric burst spacing)
+            // so consecutive TCP flights never couple into an under-determined matrix
+            // whose earliest-evidence timestamp expires newer equations.
+            Duration::from_millis(((srtt_ms.saturating_mul(3)) / 4).clamp(80, 110) as u64)
         }
     }
 
@@ -1324,6 +1377,90 @@ impl PeerConnFec {
         self.apply_remote_feedback_v2(RemoteFeedback::v1(wire_loss_pct, residual_loss_pct), now);
     }
 
+    /// Returns the RTT-scaled fast feedback ping delay while a downward policer
+    /// probe is active, allowing 2-round system identification to complete in
+    /// ~450-760ms instead of 2s without changing wire format or steady-state cadence.
+    pub(crate) fn policer_probe_delay(&self) -> Option<Duration> {
+        if !self.v2_enabled() {
+            return None;
+        }
+        let state = self.state.lock();
+        if state.phase != Phase::Active
+            || !matches!(state.guard_state, GuardState::ProbingPolicer { .. })
+        {
+            return None;
+        }
+        let latest = state.latest_rtt_ms;
+        drop(state);
+        let rtt = self.srtt_ms.load(Ordering::Relaxed).max(latest);
+        let delay_ms = if rtt == 0 {
+            250
+        } else {
+            rtt.saturating_mul(2).clamp(240, 450)
+        };
+        Some(Duration::from_millis(delay_ms as u64))
+    }
+
+    /// Bounded timeout for fast probe pings (RFC 6298 jitter-aware) so route-shift
+    /// jitter spikes do not falsely time out while lost frames on 55-65% loss never
+    /// stall a 0%-bulk-FEC probe for 2+ seconds.
+    pub(crate) fn policer_probe_timeout(&self) -> Duration {
+        let latest = self.state.lock().latest_rtt_ms;
+        let rtt = self.srtt_ms.load(Ordering::Relaxed).max(latest);
+        let var = self.rttvar_ms.load(Ordering::Relaxed);
+        let ms = if rtt == 0 {
+            650
+        } else {
+            rtt.saturating_mul(3)
+                .saturating_add(var.saturating_mul(4))
+                .saturating_add(150)
+                .clamp(600, 1200)
+        };
+        Duration::from_millis(ms as u64)
+    }
+
+    /// Fail-open safety valve when probe pings time out on extreme exogenous loss:
+    /// once wall-clock residence reaches `clamp(6 * rtt + 4 * rttvar, 800ms, 1500ms)`,
+    /// exit 0% bulk FEC immediately into `ExogenousVerified` to avoid RTO cascades.
+    pub(crate) fn on_probe_ping_timeout(&self, now: Instant) -> bool {
+        let mut state = self.state.lock();
+        if state.phase != Phase::Active {
+            return false;
+        }
+        let GuardState::ProbingPolicer {
+            pre_probe_loss,
+            started_at,
+            ..
+        } = state.guard_state
+        else {
+            return false;
+        };
+        let rtt = self.srtt_ms.load(Ordering::Relaxed).max(state.latest_rtt_ms);
+        let var = self.rttvar_ms.load(Ordering::Relaxed);
+        let max_dur_ms = if rtt == 0 {
+            950
+        } else {
+            rtt.saturating_mul(6)
+                .saturating_add(var.saturating_mul(4))
+                .clamp(800, 1500)
+        };
+        if now.saturating_duration_since(started_at) < Duration::from_millis(max_dur_ms as u64) {
+            return false;
+        }
+        state.policer_backoff_level = 0;
+        state.backfire_streak = 0;
+        state.guard_state = GuardState::ExogenousVerified {
+            verified_loss: pre_probe_loss,
+            verified_owd_ms: state.owd_squeue_ms,
+            rounds_left: 24,
+        };
+        drop(state);
+        self.congestion_guarded.store(false, Ordering::Relaxed);
+        self.bulk_fec_cap_pct
+            .store(UNBOUNDED_BULK_FEC_CAP_PCT, Ordering::Relaxed);
+        true
+    }
+
     pub(crate) fn apply_remote_feedback_v2(&self, fb: RemoteFeedback, now: Instant) {
         let wire_loss_pct = fb.wire_loss_pct;
         let residual_loss_pct = fb.residual_loss_pct;
@@ -1405,7 +1542,8 @@ impl PeerConnFec {
         let tail_drop_bloat = fb.has_v2
             && state.owd_samples >= 2
             && wire_loss_pct >= 8
-            && state.owd_squeue_ms >= (min_rtt_ms / 2).max(40);
+            && state.owd_squeue_ms >= (min_rtt_ms / 2).max(40)
+            && state.owd_squeue_ms > state.owd_var_ms.saturating_mul(2);
 
         let fec_backfired = state.prev_feedback.is_some_and(|(pw, pr, pe)| {
             pe > pw as u32
@@ -1465,14 +1603,16 @@ impl PeerConnFec {
                 GuardState::ProbingPolicer {
                     pre_probe_loss,
                     rounds,
+                    started_at,
                 } => {
                     let next_rounds = rounds.saturating_add(1);
                     if next_rounds < 2 {
-                        // Round 1 drains in-flight pre-probe FEC and rotates the 1s bucket;
-                        // round 2 measures 100% pure post-probe wire loss.
+                        // Round 1 drains in-flight pre-probe FEC and resets the receiver's
+                        // fast-probe delta bucket; round 2 reads pure post-probe wire loss.
                         state.guard_state = GuardState::ProbingPolicer {
                             pre_probe_loss,
                             rounds: next_rounds,
+                            started_at,
                         };
                         (true, 0)
                     } else if wire_loss_pct < 5
@@ -1484,27 +1624,27 @@ impl PeerConnFec {
                         let backoff = 4u8 << state.policer_backoff_level;
                         state.guard_state = GuardState::PolicerGuarded {
                             bulk_cap_pct: 0,
+                            guarded_exog_loss: wire_loss_pct,
                             backoff_rounds: backoff,
                             rounds_in_guard: 0,
                         };
                         state.backfire_streak = 0;
                         (true, 0)
-                    } else if wire_loss_pct.saturating_add(8) <= pre_probe_loss
-                        && (wire_loss_pct as u32) * 10 <= (pre_probe_loss as u32) * 6
+                    } else if wire_loss_pct.saturating_add(10) <= pre_probe_loss
+                        && (wire_loss_pct as u32) * 10 <= (pre_probe_loss as u32) * 7
                     {
-                        // Mixed policer + exogenous loss (e.g. 30M policer + 10% wire loss):
-                        // cap bulk FEC tightly to the post-probe exogenous floor so we shield
-                        // exogenous drops without re-triggering the policer cliff.
-                        // Shannon-aware exogenous floor: 1.25 * p / (1 - p) + 5%, staying
-                        // above erasure capacity for any exogenous loss without re-triggering
-                        // the policer cliff (10% -> 19%, 15% -> 27%, 20% -> 37%).
+                        // Mixed policer / Soft-QoS + exogenous loss (e.g. 30M+10% or 6M+35%):
+                        // require >=10pp AND >=30% relative drop so high-baseline Soft-QoS
+                        // (55% -> 35%) is caught cleanly, and bound bulk FEC to a Shannon-aware
+                        // exogenous floor: 1.20 * p/(1-p) + 5% (10%->19%, 20%->35%, 35%->70%, 40%->85%).
                         let p_exog = (wire_loss_pct as u32).min(45);
-                        let exog_cap = ((p_exog * 125).div_ceil(100 - p_exog) + 5).min(60);
+                        let exog_cap = ((p_exog * 120).div_ceil(100 - p_exog) + 5).min(95);
                         state.policer_backoff_level =
                             state.policer_backoff_level.saturating_add(1).min(3);
                         let backoff = 6u8 << state.policer_backoff_level;
                         state.guard_state = GuardState::PolicerGuarded {
                             bulk_cap_pct: exog_cap,
+                            guarded_exog_loss: wire_loss_pct,
                             backoff_rounds: backoff,
                             rounds_in_guard: 0,
                         };
@@ -1516,6 +1656,7 @@ impl PeerConnFec {
                         state.backfire_streak = 0;
                         state.guard_state = GuardState::ExogenousVerified {
                             verified_loss: wire_loss_pct,
+                            verified_owd_ms: state.owd_squeue_ms,
                             rounds_left: 24,
                         };
                         (false, UNBOUNDED_BULK_FEC_CAP_PCT)
@@ -1523,11 +1664,25 @@ impl PeerConnFec {
                 }
                 GuardState::PolicerGuarded {
                     bulk_cap_pct,
+                    guarded_exog_loss,
                     backoff_rounds,
                     rounds_in_guard,
                 } => {
                     let next_r = rounds_in_guard.saturating_add(1);
-                    if standing_bloat {
+                    let wave_surged = bulk_cap_pct > 0
+                        && wire_loss_pct >= guarded_exog_loss.saturating_add(15)
+                        && residual_loss_pct >= 15;
+                    if wave_surged {
+                        // Exogenous loss surged well above the guarded Soft-QoS baseline
+                        // (e.g. wave 25% -> 55%); re-probe quickly instead of starving decode.
+                        state.guard_clear_streak = 0;
+                        state.guard_state = GuardState::ProbingPolicer {
+                            pre_probe_loss: wire_loss_pct,
+                            rounds: 0,
+                            started_at: now,
+                        };
+                        (true, 0)
+                    } else if standing_bloat {
                         state.guard_clear_streak = 0;
                         let cap = if wire_loss_pct == 0 {
                             0
@@ -1536,6 +1691,7 @@ impl PeerConnFec {
                         };
                         state.guard_state = GuardState::PolicerGuarded {
                             bulk_cap_pct: cap,
+                            guarded_exog_loss,
                             backoff_rounds,
                             rounds_in_guard: 0,
                         };
@@ -1551,12 +1707,29 @@ impl PeerConnFec {
                         }
                     } else if next_r >= backoff_rounds {
                         state.guard_clear_streak = 0;
-                        state.guard_state = GuardState::Normal;
-                        (false, UNBOUNDED_BULK_FEC_CAP_PCT)
+                        if bulk_cap_pct > 0
+                            && wire_loss_pct >= guarded_exog_loss.saturating_sub(5)
+                            && state.policer_backoff_level >= 2
+                        {
+                            // Soft-QoS overshoot damping: baseline loss is still present on a
+                            // repeatedly confirmed Soft-QoS policer; extend guarded state rather
+                            // than slamming 200% FEC back into the policer cliff.
+                            state.guard_state = GuardState::PolicerGuarded {
+                                bulk_cap_pct,
+                                guarded_exog_loss,
+                                backoff_rounds,
+                                rounds_in_guard: backoff_rounds / 2,
+                            };
+                            (true, bulk_cap_pct)
+                        } else {
+                            state.guard_state = GuardState::Normal;
+                            (false, UNBOUNDED_BULK_FEC_CAP_PCT)
+                        }
                     } else {
                         state.guard_clear_streak = 0;
                         state.guard_state = GuardState::PolicerGuarded {
                             bulk_cap_pct,
+                            guarded_exog_loss,
                             backoff_rounds,
                             rounds_in_guard: next_r,
                         };
@@ -1565,28 +1738,35 @@ impl PeerConnFec {
                 }
                 GuardState::ExogenousVerified {
                     verified_loss,
+                    verified_owd_ms,
                     rounds_left,
                 } => {
-                    if tail_drop_bloat || (standing_bloat && wire_loss_pct >= 5) {
+                    // Only interrupt ExogenousVerified when queue or loss worsens clearly
+                    // beyond the already-verified baseline (prevents 2-minute re-probe loops
+                    // after a +100ms route/queue degradation shift on high-loss links).
+                    let owd_worsened = state.owd_squeue_ms
+                        >= verified_owd_ms.saturating_add((min_rtt_ms / 2).max(40));
+                    let loss_worsened = wire_loss_pct >= verified_loss.saturating_add(12);
+                    if (tail_drop_bloat || (standing_bloat && wire_loss_pct >= 5)) && owd_worsened {
                         state.guard_state = GuardState::ProbingPolicer {
                             pre_probe_loss: wire_loss_pct,
                             rounds: 0,
+                            started_at: now,
                         };
                         (true, 0)
-                    } else if standing_bloat {
+                    } else if standing_bloat && wire_loss_pct < 5 && owd_worsened {
                         state.guard_state = GuardState::PolicerGuarded {
                             bulk_cap_pct: 0,
+                            guarded_exog_loss: wire_loss_pct,
                             backoff_rounds: 6,
                             rounds_in_guard: 0,
                         };
                         (true, 0)
-                    } else if rate_collapsed
-                        || (shallow_collapse
-                            && wire_loss_pct >= verified_loss.saturating_add(15))
-                    {
+                    } else if (rate_collapsed || shallow_collapse) && loss_worsened {
                         state.guard_state = GuardState::ProbingPolicer {
                             pre_probe_loss: wire_loss_pct,
                             rounds: 0,
+                            started_at: now,
                         };
                         (true, 0)
                     } else if rounds_left <= 1 {
@@ -1595,15 +1775,16 @@ impl PeerConnFec {
                     } else {
                         state.guard_state = GuardState::ExogenousVerified {
                             verified_loss,
+                            verified_owd_ms,
                             rounds_left: rounds_left - 1,
                         };
                         (false, UNBOUNDED_BULK_FEC_CAP_PCT)
                     }
                 }
                 GuardState::Normal => {
-                    // Policer fixed-point breaker (mirrors tcp_elastic_fec v1.1.0):
-                    // if unverified high-rate bulk loss persists, run one clean 0%-bulk-FEC
-                    // downward probe to separate drop policers / tail-drop from exogenous loss.
+                    // Policer fixed-point breaker (mirrors tcp_elastic_fec v1.1.3):
+                    // if unverified high bulk loss persists (including 2-6 Mbps Soft-QoS
+                    // where source pps is 80-170), run one fast RTT-scaled downward probe.
                     let unverified_high_bulk_loss = tx_pps >= 180
                         && wire_loss_pct >= 28
                         && residual_loss_pct >= 5
@@ -1612,11 +1793,13 @@ impl PeerConnFec {
                         state.guard_state = GuardState::ProbingPolicer {
                             pre_probe_loss: wire_loss_pct,
                             rounds: 0,
+                            started_at: now,
                         };
                         (true, 0)
                     } else if standing_bloat {
                         state.guard_state = GuardState::PolicerGuarded {
                             bulk_cap_pct: 0,
+                            guarded_exog_loss: wire_loss_pct,
                             backoff_rounds: 6,
                             rounds_in_guard: 0,
                         };
@@ -1625,6 +1808,7 @@ impl PeerConnFec {
                         state.guard_state = GuardState::ProbingPolicer {
                             pre_probe_loss: wire_loss_pct,
                             rounds: 0,
+                            started_at: now,
                         };
                         (true, 0)
                     } else {
@@ -1673,10 +1857,10 @@ impl PeerConnFec {
             (wire_loss_pct as u32).min(100)
         } else {
             if residual_loss_pct > 0 {
-                let boost = (residual_loss_pct as u32).clamp(3, 10);
-                state.feedback_headroom_pct = (state.feedback_headroom_pct + boost).min(15);
+                let boost = (residual_loss_pct as u32).clamp(2, 5);
+                state.feedback_headroom_pct = (state.feedback_headroom_pct + boost).min(8);
             } else {
-                state.feedback_headroom_pct = state.feedback_headroom_pct.saturating_sub(3);
+                state.feedback_headroom_pct = state.feedback_headroom_pct.saturating_sub(2);
             }
             (wire_loss_pct as u32 + state.feedback_headroom_pct).min(100)
         };

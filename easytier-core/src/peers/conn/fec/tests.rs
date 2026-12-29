@@ -661,12 +661,12 @@ fn closed_loop_feedback_adjusts_headroom_and_falls_back_when_idle() {
     // Residual loss boosts headroom gently without exploding p/(1-p).
     fec.apply_remote_feedback(30, 5, t0);
     assert_eq!(fec.loss_rate_pct(), 35);
-    // Clean feedback decays headroom smoothly by 3% per report.
+    // Clean feedback decays headroom smoothly by 2% per report.
     fec.apply_remote_feedback(30, 0, t0 + Duration::from_secs(1));
-    assert_eq!(fec.loss_rate_pct(), 32);
+    assert_eq!(fec.loss_rate_pct(), 33);
     // Fresh feedback suppresses stale ping loss updates.
     fec.set_ping_loss_rate_pct(80, t0 + Duration::from_secs(3));
-    assert_eq!(fec.loss_rate_pct(), 32);
+    assert_eq!(fec.loss_rate_pct(), 33);
     // After 15s idle fallback window, ping loss resumes control.
     fec.set_ping_loss_rate_pct(12, t0 + Duration::from_secs(17));
     assert_eq!(fec.loss_rate_pct(), 12);
@@ -1483,4 +1483,255 @@ fn coded_harq_chunks_large_24_packet_nack_burst_without_panicking() {
         recovered.insert(id, peer.to_vec());
     }
     assert_eq!(recovered.len(), 24);
+}
+
+#[test]
+fn fast_probe_bucket_soft_qos_route_shift_and_timeout_fail_open() {
+    use super::{DeliveryWindow, RxLossTracker};
+    let t0 = Instant::now();
+
+    // 1. Fast-probe delta bucket isolates [250ms, 500ms] post-probe traffic cleanly.
+    let mut delivered = DeliveryWindow::new();
+    let mut tracker = RxLossTracker::new(t0);
+    for id in 0..80u64 {
+        if id % 2 == 0 {
+            delivered.insert(id);
+            tracker.on_source_sized(id, 1300, t0 + Duration::from_millis(200), &delivered, codec::RECOVERY_LIFETIME, false);
+        }
+    }
+    // Round 1 drain snap resets since_last_snap at +250ms.
+    let r1 = tracker
+        .snapshot_v2(t0 + Duration::from_millis(250), &delivered, codec::RECOVERY_LIFETIME, 0)
+        .unwrap();
+    assert!((48..=52).contains(&r1.wire_loss_pct));
+    // Post-probe packets between +250ms and +500ms have only 10% loss.
+    for id in 80..140u64 {
+        if id % 10 != 0 {
+            delivered.insert(id);
+            tracker.on_source_sized(id, 1300, t0 + Duration::from_millis(450), &delivered, codec::RECOVERY_LIFETIME, false);
+        }
+    }
+    let r2 = tracker
+        .snapshot_v2(t0 + Duration::from_millis(500), &delivered, codec::RECOVERY_LIFETIME, 0)
+        .unwrap();
+    assert!((8..=12).contains(&r2.wire_loss_pct));
+
+    let make_v2 = || {
+        let fec = PeerConnFec::new(
+            &Flags {
+                enable_udp_fec: true,
+                ..Default::default()
+            },
+            None,
+        );
+        fec.set_remote_features(&[
+            FEATURE.to_owned(),
+            super::FEEDBACK_FEATURE.to_owned(),
+            super::HARQ_FEATURE.to_owned(),
+            super::V2_FEATURE.to_owned(),
+        ]);
+        fec.set_tx_pps(220);
+        fec.update_rtt_estimate(125_000, 10_000, 120_000, 125_000);
+        fec
+    };
+
+    // 2. Soft-QoS (55% pre-probe -> 35% post-probe, -20pp / -36% rel) must enter
+    // PolicerGuarded with Shannon-aware cap (~70%, strictly above 54% capacity) and
+    // escape immediately if an exogenous wave jumps to 55%+.
+    let fec_soft = make_v2();
+    fec_soft.apply_remote_feedback_v2(
+        super::RemoteFeedback { wire_loss_pct: 35, residual_loss_pct: 4, max_burst_loss: 3, owd_queue_ms: 8, rx_rate_8k: 120, has_v2: true },
+        t0,
+    );
+    fec_soft.apply_remote_feedback_v2(
+        super::RemoteFeedback { wire_loss_pct: 55, residual_loss_pct: 12, max_burst_loss: 4, owd_queue_ms: 10, rx_rate_8k: 110, has_v2: true },
+        t0 + Duration::from_secs(1),
+    );
+    assert!(fec_soft.policer_probe_delay().is_some());
+    fec_soft.apply_remote_feedback_v2(
+        super::RemoteFeedback { wire_loss_pct: 40, residual_loss_pct: 10, max_burst_loss: 3, owd_queue_ms: 6, rx_rate_8k: 95, has_v2: true },
+        t0 + Duration::from_millis(1260),
+    );
+    fec_soft.apply_remote_feedback_v2(
+        super::RemoteFeedback { wire_loss_pct: 35, residual_loss_pct: 8, max_burst_loss: 2, owd_queue_ms: 5, rx_rate_8k: 95, has_v2: true },
+        t0 + Duration::from_millis(1520),
+    );
+    assert!(fec_soft.congestion_guarded());
+    assert!((65..=75).contains(&fec_soft.bulk_fec_cap_pct()));
+    // Sudden wave surge to 55% with high residual triggers immediate re-probe.
+    fec_soft.apply_remote_feedback_v2(
+        super::RemoteFeedback { wire_loss_pct: 55, residual_loss_pct: 22, max_burst_loss: 5, owd_queue_ms: 6, rx_rate_8k: 60, has_v2: true },
+        t0 + Duration::from_millis(2520),
+    );
+    assert!(fec_soft.policer_probe_delay().is_some());
+
+    // 3. Route-shift (+115ms OWD + 45% exogenous loss): ExogenousVerified must NOT
+    // re-enter ProbingPolicer on the already-verified shifted OWD baseline.
+    let fec_shift = make_v2();
+    fec_shift.apply_remote_feedback_v2(
+        super::RemoteFeedback { wire_loss_pct: 15, residual_loss_pct: 1, max_burst_loss: 1, owd_queue_ms: 5, rx_rate_8k: 300, has_v2: true },
+        t0,
+    );
+    fec_shift.apply_remote_feedback_v2(
+        super::RemoteFeedback { wire_loss_pct: 45, residual_loss_pct: 12, max_burst_loss: 4, owd_queue_ms: 115, rx_rate_8k: 180, has_v2: true },
+        t0 + Duration::from_secs(1),
+    );
+    assert!(fec_shift.policer_probe_delay().is_some());
+    fec_shift.apply_remote_feedback_v2(
+        super::RemoteFeedback { wire_loss_pct: 45, residual_loss_pct: 20, max_burst_loss: 4, owd_queue_ms: 115, rx_rate_8k: 140, has_v2: true },
+        t0 + Duration::from_millis(1260),
+    );
+    fec_shift.apply_remote_feedback_v2(
+        super::RemoteFeedback { wire_loss_pct: 44, residual_loss_pct: 22, max_burst_loss: 4, owd_queue_ms: 115, rx_rate_8k: 130, has_v2: true },
+        t0 + Duration::from_millis(1520),
+    );
+    assert!(!fec_shift.congestion_guarded());
+    // Subsequent ticks on the SAME shifted +115ms OWD baseline must stay ExogenousVerified!
+    for sec in 2..=5u64 {
+        fec_shift.apply_remote_feedback_v2(
+            super::RemoteFeedback { wire_loss_pct: 45, residual_loss_pct: 3, max_burst_loss: 4, owd_queue_ms: 115, rx_rate_8k: 260, has_v2: true },
+            t0 + Duration::from_secs(sec),
+        );
+        assert!(!fec_shift.congestion_guarded(), "looped back at sec {sec}");
+    }
+
+    // 4. Probe ping timeout fail-open: if pings time out past max probe residence,
+    // immediately exit 0% bulk FEC into ExogenousVerified.
+    let fec_to = make_v2();
+    fec_to.apply_remote_feedback_v2(
+        super::RemoteFeedback { wire_loss_pct: 20, residual_loss_pct: 2, max_burst_loss: 2, owd_queue_ms: 5, rx_rate_8k: 300, has_v2: true },
+        t0,
+    );
+    fec_to.apply_remote_feedback_v2(
+        super::RemoteFeedback { wire_loss_pct: 58, residual_loss_pct: 18, max_burst_loss: 5, owd_queue_ms: 6, rx_rate_8k: 120, has_v2: true },
+        t0 + Duration::from_secs(1),
+    );
+    assert!(fec_to.policer_probe_delay().is_some());
+    assert!(!fec_to.on_probe_ping_timeout(t0 + Duration::from_millis(1400)));
+    assert!(fec_to.on_probe_ping_timeout(t0 + Duration::from_millis(2100)));
+    assert!(!fec_to.congestion_guarded());
+    assert_eq!(fec_to.bulk_fec_cap_pct(), super::UNBOUNDED_BULK_FEC_CAP_PCT);
+}
+
+#[test]
+fn small_block_binomial_escapes_extreme_loss_cwnd_trap() {
+    let mut tx = super::send::Tx::new(1400);
+    tx.set_harq_enabled(true);
+    tx.set_v2_enabled(true);
+    tx.set_loss_rate_pct(55);
+    let now = Instant::now();
+    // 3 source packets (small cwnd=3 post-RTO burst) at 55% loss must emit >= 8 repairs
+    // via the 2-sigma finite-block binomial upper bound rather than stopping at 6.
+    for id in 0..3u64 {
+        let pkt = source(id as u8, 1200);
+        tx.accepted(id, pkt.tunnel_payload(), now);
+    }
+    let mut repairs = tx.take_repairs(now).len();
+    for step in 1..=12 {
+        repairs += tx.take_repairs(now + Duration::from_millis(step * 15)).len();
+    }
+    assert!(repairs >= 8, "expected >= 8 binomial repairs for n=3 at 55% loss, got {repairs}");
+}
+
+#[test]
+fn isolated_critical_packet_mid_bulk_never_corrupts_sliding_window_repairs() {
+    let mut tx = super::send::Tx::new(1400);
+    tx.set_harq_enabled(true);
+    tx.set_v2_enabled(true);
+    tx.set_loss_rate_pct(35);
+    let mut rx = codec::Decoder::new(1400);
+    let now = Instant::now();
+
+    // Prime tx_pps >= 30 so critical_interactive isolation actually activates.
+    let mut originals = Vec::new();
+    for id in 0..40u64 {
+        let is_crit = id == 35;
+        let pkt = source(id as u8, if is_crit { 64 } else { 1200 });
+        tx.accepted_classified(id, pkt.tunnel_payload(), is_crit, now);
+        originals.push((id, pkt));
+        if id < 30 {
+            let _ = tx.take_repairs(now);
+            let _ = tx.take_retransmits(now);
+            rx.source(id, originals[id as usize].1.tunnel_payload(), now);
+        }
+    }
+
+    // Collect all bulk sliding-window repairs + isolated critical repairs for ids 30..40.
+    let mut bulk_repairs = tx.take_repairs(now);
+    let mut crit_repairs = tx.take_retransmits(now);
+    for step in 1..=8 {
+        let t = now + Duration::from_millis(step * 15);
+        bulk_repairs.extend(tx.take_repairs(t));
+        crit_repairs.extend(tx.take_retransmits(t));
+    }
+    assert!(!bulk_repairs.is_empty());
+    assert!(!crit_repairs.is_empty());
+
+    // Drop bulk ids 33, 36, 37 AND critical id 35; deliver the rest of 30..40.
+    for id in 30..40u64 {
+        if matches!(id, 33 | 35 | 36 | 37) {
+            continue;
+        }
+        rx.source(id, originals[id as usize].1.tunnel_payload(), now);
+    }
+    // Feed both critical single-symbol repairs and bulk sliding-window repairs.
+    for frame in crit_repairs.into_iter().chain(bulk_repairs.into_iter()) {
+        if let Some((first, count, repair_id, symbol)) = wire::parse_repair(&frame, 1400) {
+            rx.repair(first, count, repair_id, symbol, now);
+        }
+    }
+    let mut recovered = std::collections::BTreeMap::new();
+    while let Some((rid, data, _)) = rx.take_recovered() {
+        recovered.insert(rid, data.to_vec());
+    }
+    for dropped in [33u64, 35, 36, 37] {
+        let got = recovered.get(&dropped).unwrap_or_else(|| panic!("failed to recover id {dropped}"));
+        let expected = originals[dropped as usize].1.tunnel_payload();
+        assert_eq!(got.as_slice(), expected, "corrupted recovery for id {dropped}");
+    }
+}
+
+#[test]
+fn paced_low_cwnd_keeps_full_repairs_and_policer_cap_applies_to_small_batches() {
+    let mut tx = super::send::Tx::new(1400);
+    tx.set_harq_enabled(true);
+    tx.set_v2_enabled(true);
+    tx.set_loss_rate_pct(55);
+    let t0 = Instant::now();
+    // Warm tx_pps >= 40 so flow is classified as active paced TCP (not lone sparse Ping).
+    for i in 0..45u64 {
+        let at = t0 + Duration::from_millis(i * 10);
+        let pkt = source(i as u8, 1000);
+        let (id, _) = tx.prepare(&pkt).unwrap();
+        tx.accepted(id, pkt.tunnel_payload(), at);
+        let _ = tx.take_repairs(at);
+        let _ = tx.take_repairs(at + Duration::from_millis(20));
+    }
+    // Now simulate cwnd=4 paced at 1 packet every 25ms at 55% loss:
+    // each single-packet batch must emit full 5 repairs within 8ms BATCH_DELAY
+    // instead of being truncated to 1-2 repairs by sparse reset_batch().
+    let mut emitted_total = 0usize;
+    let base = t0 + Duration::from_millis(500);
+    for j in 0..4u64 {
+        let at = base + Duration::from_millis(j * 25);
+        let pkt = source((100 + j) as u8, 1000);
+        let (id, _) = tx.prepare(&pkt).unwrap();
+        tx.accepted(id, pkt.tunnel_payload(), at);
+        emitted_total += tx.take_repairs(at).len();
+        emitted_total += tx.take_repairs(at + Duration::from_millis(20)).len();
+    }
+    assert!(
+        emitted_total >= 16,
+        "paced cwnd=4 at 55% loss must emit >=4 repairs/pkt, got {emitted_total}"
+    );
+
+    // When ProbingPolicer drops bulk_fec_cap_pct to 0 on an active stream (>=40 pps),
+    // even n=1..4 batches must drop bulk repairs to 0 (no sparse-floor bypass).
+    tx.set_bulk_fec_cap_pct(0);
+    let p_at = base + Duration::from_millis(120);
+    let pkt = source(201u8, 1000);
+    let (id, _) = tx.prepare(&pkt).unwrap();
+    tx.accepted(id, pkt.tunnel_payload(), p_at);
+    assert_eq!(tx.take_repairs(p_at).len(), 0);
+    assert_eq!(tx.take_repairs(p_at + Duration::from_millis(25)).len(), 0);
 }

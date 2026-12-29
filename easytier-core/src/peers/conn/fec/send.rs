@@ -28,7 +28,7 @@ pub(super) fn adaptive_repair_pct(loss_pct: u32) -> usize {
     }
     let p = (loss_pct as usize).min(65);
     let raw = (p * 150).div_ceil(100 - p) + 20;
-    (raw.div_ceil(10) * 10).min(200)
+    (raw.div_ceil(10) * 10).min(250)
 }
 
 /// Non-uniform geometric time-diversity offset from batch/retransmit start (adapted from
@@ -226,7 +226,12 @@ impl Tx {
     }
 
     pub fn set_loss_rate_pct(&mut self, loss_rate_pct: u32) {
-        self.loss_rate_pct = loss_rate_pct.min(100);
+        let next = loss_rate_pct.min(100);
+        if next >= self.loss_rate_pct.saturating_add(15) && !self.sources.is_empty() {
+            self.sources.clear();
+            self.reset_batch();
+        }
+        self.loss_rate_pct = next;
     }
 
     pub fn set_harq_enabled(&mut self, enabled: bool) {
@@ -424,15 +429,21 @@ impl Tx {
                     let total_coded = if self.congestion_guarded {
                         k
                     } else if is_bulk_chunk {
-                        // On high-rate bulk streams where proactive RLNC is already running,
-                        // emit exact degrees-of-freedom (1.0x..1.2x) under a 25% rate budget
-                        // so HARQ never double-bills on top of proactive RLNC.
+                        // On bulk streams where proactive RLNC is already running, still
+                        // scale HARQ coded frames by 1/(1-p) under the rate budget: sending
+                        // only k+1 frames at 45-55% loss delivers <k equations and fails rank.
                         let budget = self.bulk_harq_budget_remaining(now);
                         if budget < k {
                             continue;
                         }
-                        let extra = if self.loss_rate_pct >= 25 { 1 } else { 0 };
-                        let n = (k + extra).min(budget);
+                        let p = self.loss_rate_pct.min(60);
+                        let scaled = (k * 100).div_ceil(100 - p);
+                        let margin = if p >= 25 { 1 } else { 0 };
+                        let target = (scaled + margin).min(k * 2 + 2).max(k);
+                        let n = target.min(budget);
+                        if n.saturating_mul(100 - p) < k.saturating_mul(80) {
+                            continue;
+                        }
                         self.bulk_harq_sent_win = self.bulk_harq_sent_win.saturating_add(n);
                         n
                     } else {
@@ -451,7 +462,10 @@ impl Tx {
                         base_id,
                         bitmap: hit_bitmap,
                         started_at: now,
-                        immediate: k.min(u8::MAX as u32) as u8,
+                        immediate: total_coded
+                            .saturating_sub(if total_coded > k + 2 { 2 } else { 0 })
+                            .max(k)
+                            .min(u8::MAX as u32) as u8,
                         sent: 0,
                         remaining: total_coded.min(u8::MAX as u32) as u8,
                         next_at: now,
@@ -675,6 +689,7 @@ impl Tx {
             && self.batch_sources <= SPARSE_TAIL_MAX_SOURCES
             && self.loss_rate_pct >= 3
             && !self.is_zero_redundancy()
+            && self.recent_tx_pps() < 20
     }
 
     fn is_zero_redundancy(&self) -> bool {
@@ -721,16 +736,20 @@ impl Tx {
         } else {
             adaptive_repair_pct(self.loss_rate_pct)
         };
-        if n > SPARSE_TAIL_MAX_SOURCES {
+        let bulk_bounded = self.bulk_fec_cap_pct < super::UNBOUNDED_BULK_FEC_CAP_PCT
+            && (n > SPARSE_TAIL_MAX_SOURCES || self.recent_tx_pps() >= 40);
+        if bulk_bounded {
             pct = pct.min(self.bulk_fec_cap_pct as usize);
         }
         let mut early = (n * pct) / 100;
         let mut tail = (n * pct).div_ceil(100);
-        // Protect sparse interactive bursts (Ping/SSH/RPC) smoothly via closed-form
-        // binomial target failure probability p^(1+r) <= eps without inflating bulk overhead.
-        if n <= SPARSE_TAIL_MAX_SOURCES && self.loss_rate_pct >= 3 {
+        // Protect sparse interactive bursts (Ping/SSH/RPC) and unbounded small-cwnd
+        // flights via closed-form binomial target failure probability without overriding
+        // active policer probes / Soft-QoS caps on bulk streams (critical <=300B packets
+        // stay protected via pending_critical).
+        if !bulk_bounded && n <= SPARSE_TAIL_MAX_SOURCES && self.loss_rate_pct >= 3 {
             let (eps_pm, max_r) = if self.harq_enabled {
-                (20, 4)
+                (20, if self.loss_rate_pct >= 45 { 5 } else { 4 })
             } else {
                 (10, 5)
             };
@@ -741,22 +760,39 @@ impl Tx {
                 // in addition to 1 immediate repair when correlated fades are active.
                 floor = floor.max(3);
             }
+            // For multi-packet small blocks (n = 2..=4, e.g. TCP slow-start or post-RTO
+            // cwnd=2..4 recovery) at high loss, sparse_copies_for_target only solves n=1;
+            // apply the 2-sigma finite-block binomial upper bound so small-cwnd flows can
+            // decode cleanly and climb into full sliding-window RLNC without stalling.
+            if n >= 2 && self.loss_rate_pct >= 15 {
+                let p = (self.loss_rate_pct.min(60) as f64) / 100.0;
+                let q = 1.0 - p;
+                let nf = n as f64;
+                let binom_tail = ((nf * p + 2.0 * (nf * p * q).sqrt()) / q).ceil() as usize;
+                let cap = ((n * 300).div_ceil(100)).min(n + 8);
+                floor = floor.max(binom_tail.min(cap));
+            }
             tail = tail.max(floor);
             if floor >= 2 {
                 early = early.max(1);
             }
-        } else if n < BATCH_SIZE && self.loss_rate_pct >= 15 {
+        } else if !bulk_bounded && n < BATCH_SIZE && self.loss_rate_pct >= 15 {
             let p = (self.loss_rate_pct.min(60) as f64) / 100.0;
             let q = 1.0 - p;
             let nf = n as f64;
             let binom_tail = ((nf * p + 2.0 * (nf * p * q).sqrt()) / q).ceil() as usize;
-            tail = tail.max(binom_tail).min((n * 200).div_ceil(100));
-        } else if self.loss_rate_pct >= 35 {
+            let cap = if self.loss_rate_pct >= 45 {
+                (n * 240).div_ceil(100)
+            } else {
+                (n * 200).div_ceil(100)
+            };
+            tail = tail.max(binom_tail).min(cap);
+        } else if !bulk_bounded && self.loss_rate_pct >= 35 {
             tail = tail.max(3);
-        } else if self.loss_rate_pct >= 20 {
+        } else if !bulk_bounded && self.loss_rate_pct >= 20 {
             tail = tail.max(2);
         }
-        if n > SPARSE_TAIL_MAX_SOURCES && self.bulk_fec_cap_pct < super::UNBOUNDED_BULK_FEC_CAP_PCT {
+        if bulk_bounded {
             let cap = self.bulk_fec_cap_pct as usize;
             tail = tail.min((n * cap).div_ceil(100));
             early = early.min(tail);
@@ -837,19 +873,20 @@ impl Tx {
                 });
             }
         }
-        // Only push into the shared sliding window when not isolating a tiny packet
-        // alongside bulk traffic (avoiding 20x size padding when small+large mix),
-        // OR always push when not bulk-concurrent so overlapping batch recovery works.
-        if !isolate_critical {
-            if self.sources.len() == codec::WINDOW {
-                self.sources.pop_front();
-            }
-            self.sources.push_back(Source {
-                id,
-                symbol,
-                accepted_at: now,
-            });
+        // Always preserve strict contiguity in self.sources (sources[i].id == first + i):
+        // wrap_repair encodes a contiguous ID span [first, first + len), so skipping an
+        // isolated critical packet would shift every subsequent symbol ID by -1 and
+        // poison bulk Gaussian elimination on the receiver. Isolated critical packets
+        // still get dedicated small single-symbol repairs via pending_critical and do
+        // not trigger bulk batch emissions.
+        if self.sources.len() == codec::WINDOW {
+            self.sources.pop_front();
         }
+        self.sources.push_back(Source {
+            id,
+            symbol,
+            accepted_at: now,
+        });
         self.note_tx_rate(now);
         if self.should_buffer_replay(now) {
             if self.replay.len() == REPLAY_LIMIT {
@@ -872,7 +909,10 @@ impl Tx {
                 .batch_started
                 .is_some_and(|start| start + SPARSE_TAIL_STEP <= now)
         {
-            self.reset_batch();
+            let (_, cur_tail) = self.repair_targets();
+            if self.batch_repairs >= cur_tail {
+                self.reset_batch();
+            }
         }
         if self.is_zero_redundancy() || isolate_critical {
             if self.is_zero_redundancy() {
@@ -949,6 +989,11 @@ impl Tx {
         let Some(first) = self.sources.front().map(|source| source.id) else {
             return Vec::new();
         };
+        debug_assert!(self
+            .sources
+            .iter()
+            .enumerate()
+            .all(|(i, source)| source.id == first + i as u64));
         let Some(next_repair) = self.next_repair.checked_add(count as u32) else {
             self.exhausted = true;
             self.sources.clear();
@@ -1262,8 +1307,9 @@ mod tests {
         assert_eq!(adaptive_repair_pct(30), 90);
         assert_eq!(adaptive_repair_pct(40), 120);
         assert_eq!(adaptive_repair_pct(45), 150);
-        assert_eq!(adaptive_repair_pct(65), 200);
-        assert_eq!(adaptive_repair_pct(100), 200);
+        assert_eq!(adaptive_repair_pct(55), 210);
+        assert_eq!(adaptive_repair_pct(65), 250);
+        assert_eq!(adaptive_repair_pct(100), 250);
     }
 
     #[test]
