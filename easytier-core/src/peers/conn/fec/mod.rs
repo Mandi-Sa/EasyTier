@@ -45,7 +45,7 @@ const OWD_BUCKET_DURATION: Duration = Duration::from_secs(30);
 const OWD_BUCKETS: usize = 4;
 const CLEAN_NACK_QUIET_WINDOW: Duration = Duration::from_secs(6);
 const MIN_RTT_REANCHOR_WINDOW: Duration = Duration::from_secs(10);
-const UNBOUNDED_BULK_FEC_CAP_PCT: u32 = 200;
+const UNBOUNDED_BULK_FEC_CAP_PCT: u32 = 250;
 
 /// Active policer system-identification state machine (adapted from tcp_elastic_fec
 /// EFEC_GUARD and upgraded with dual-ended exact one-way wire loss & delivery rate).
@@ -1108,9 +1108,13 @@ impl PeerConnFec {
     pub(super) fn source_lifetime(&self) -> Duration {
         let srtt_ms = self.srtt_ms.load(Ordering::Relaxed);
         if srtt_ms == 0 {
-            Duration::from_millis(160)
+            Duration::from_millis(100)
         } else {
-            Duration::from_millis((srtt_ms.saturating_mul(2)).clamp(160, 600) as u64)
+            // Keep proactive sliding-window coupling strictly sub-RTT (bounded to
+            // [80ms, 110ms], still covering intra-flight 65ms geometric burst spacing)
+            // so consecutive TCP flights never couple into an under-determined matrix
+            // whose earliest-evidence timestamp expires newer equations.
+            Duration::from_millis(((srtt_ms.saturating_mul(3)) / 4).clamp(80, 110) as u64)
         }
     }
 
