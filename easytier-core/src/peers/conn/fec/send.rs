@@ -31,6 +31,61 @@ pub(super) fn adaptive_repair_pct(loss_pct: u32) -> usize {
     (raw.div_ceil(10) * 10).min(200)
 }
 
+/// Non-uniform geometric time-diversity offset from batch/retransmit start (adapted from
+/// tcp_elastic_fec v1.1.0). Copy 1 fires at +0.75*dt for fast random-loss recovery; copy 2
+/// fires at +2.5*dt normally, or stretches adaptively up to `min(srtt + 20ms, 65ms)` when
+/// correlated burst blackouts (`max_burst_loss >= 3`) are observed so it bridges 50ms fades.
+pub(super) fn geometric_copy_offset(
+    copy_idx: usize,
+    srtt_ms: u32,
+    rttvar_ms: u32,
+    max_burst_loss: u8,
+) -> Duration {
+    if copy_idx == 0 {
+        return Duration::ZERO;
+    }
+    let srtt = if srtt_ms == 0 { 80 } else { srtt_ms.clamp(2, 1000) };
+    let var = rttvar_ms.min(250);
+    let upper = (srtt / 3).min(15).max(2);
+    let lower = (srtt / 6).min(2).max(1).min(upper);
+    let dt = (srtt / 12).max(var / 2).clamp(lower, upper);
+    let base_span = (srtt / 3).clamp(4, 30);
+    let off1 = ((dt * 3) / 4).clamp(1, (base_span / 2).max(1));
+
+    let burst_level = if max_burst_loss >= 6 {
+        3u32
+    } else if max_burst_loss >= 3 {
+        2u32
+    } else if max_burst_loss >= 2 {
+        1u32
+    } else {
+        0u32
+    };
+
+    let off_ms = if copy_idx == 1 {
+        off1
+    } else if copy_idx == 2 {
+        if burst_level > 0 && srtt >= 20 {
+            let burst_cap = (srtt + 20).min(65);
+            let target = ((dt * 5) / 2) + burst_level * 24;
+            target.clamp(off1 + 2, base_span.max(burst_cap).max(off1 + 2))
+        } else {
+            ((dt * 5) / 2).clamp(off1 + 1, base_span.max(off1 + 1))
+        }
+    } else {
+        let prev = if burst_level > 0 && srtt >= 20 {
+            let burst_cap = (srtt + 20).min(65);
+            (((dt * 5) / 2) + burst_level * 24)
+                .clamp(off1 + 2, base_span.max(burst_cap).max(off1 + 2))
+        } else {
+            ((dt * 5) / 2).clamp(off1 + 1, base_span.max(off1 + 1))
+        };
+        let extra = ((copy_idx - 2) as u32).saturating_mul(dt.max(4));
+        (prev + extra).min(80)
+    };
+    Duration::from_millis(off_ms as u64)
+}
+
 /// Closed-form binomial sparse repair solver: minimal `r in 0..=max_r` such that
 /// `(loss_pct / 100)^(1 + r) <= eps_pm / 1000`. Eliminates arbitrary loss cliffs.
 pub(super) fn sparse_copies_for_target(loss_pct: u32, eps_pm: u32, max_r: usize) -> usize {
@@ -66,6 +121,8 @@ struct ReplayEntry {
 
 struct PendingRetx {
     id: u64,
+    started_at: Instant,
+    sent: u8,
     remaining: u8,
     next_at: Instant,
 }
@@ -79,6 +136,9 @@ pub(super) struct Tx {
     v2_enabled: bool,
     confirmed_clean: bool,
     congestion_guarded: bool,
+    bulk_fec_cap_pct: u32,
+    srtt_ms: u32,
+    rttvar_ms: u32,
     max_burst_loss: u8,
     source_lifetime: Duration,
     harq_timings: super::HarqTimings,
@@ -107,6 +167,9 @@ impl Tx {
             v2_enabled: false,
             confirmed_clean: false,
             congestion_guarded: false,
+            bulk_fec_cap_pct: super::UNBOUNDED_BULK_FEC_CAP_PCT,
+            srtt_ms: 0,
+            rttvar_ms: 0,
             max_burst_loss: 0,
             source_lifetime: SOURCE_LIFETIME,
             harq_timings: super::harq_timings(0, 0),
@@ -159,6 +222,20 @@ impl Tx {
 
     pub fn set_congestion_guarded(&mut self, guarded: bool) {
         self.congestion_guarded = guarded;
+        if guarded && self.bulk_fec_cap_pct > 30 {
+            self.bulk_fec_cap_pct = 30;
+        } else if !guarded && self.bulk_fec_cap_pct < super::UNBOUNDED_BULK_FEC_CAP_PCT {
+            self.bulk_fec_cap_pct = super::UNBOUNDED_BULK_FEC_CAP_PCT;
+        }
+    }
+
+    pub fn set_bulk_fec_cap_pct(&mut self, cap_pct: u32) {
+        self.bulk_fec_cap_pct = cap_pct.min(super::UNBOUNDED_BULK_FEC_CAP_PCT);
+    }
+
+    pub fn set_rtt_ms(&mut self, srtt_ms: u32, rttvar_ms: u32) {
+        self.srtt_ms = srtt_ms;
+        self.rttvar_ms = rttvar_ms;
     }
 
     pub fn recent_tx_pps(&self) -> u32 {
@@ -240,6 +317,8 @@ impl Tx {
             self.replay[idx].last_retx = Some(now);
             self.pending_retx.push_back(PendingRetx {
                 id,
+                started_at: now,
+                sent: 0,
                 remaining: copies,
                 next_at: now,
             });
@@ -269,9 +348,20 @@ impl Tx {
             } else {
                 frames.push(wire::wrap_source_bytes(item.id, &self.replay[idx].peer));
             }
+            item.sent = item.sent.saturating_add(1);
             item.remaining -= 1;
             if item.remaining > 0 {
-                item.next_at = now + RETX_STEP;
+                let next_offset = if self.v2_enabled || self.srtt_ms > 0 {
+                    geometric_copy_offset(
+                        item.sent as usize,
+                        self.srtt_ms,
+                        self.rttvar_ms,
+                        self.max_burst_loss,
+                    )
+                } else {
+                    RETX_STEP * item.sent as u32
+                };
+                item.next_at = (item.started_at + next_offset).max(now + Duration::from_millis(1));
                 self.pending_retx.push_back(item);
             }
         }
@@ -289,10 +379,24 @@ impl Tx {
         self.confirmed_clean && self.loss_rate_pct == 0 && self.harq_enabled
     }
 
+    fn sparse_offset_for(&self, paced_index: usize) -> Duration {
+        if self.v2_enabled || self.srtt_ms > 0 {
+            geometric_copy_offset(
+                paced_index,
+                self.srtt_ms,
+                self.rttvar_ms,
+                self.max_burst_loss,
+            )
+        } else {
+            SPARSE_TAIL_STEP * paced_index as u32
+        }
+    }
+
     fn tail_deadline(&self) -> Option<Instant> {
         let start = self.batch_started?;
         if self.is_sparse_paced() {
-            self.next_tail_repair.or(Some(start + SPARSE_TAIL_STEP))
+            self.next_tail_repair
+                .or(Some(start + self.sparse_offset_for(1)))
         } else {
             Some(start + BATCH_DELAY)
         }
@@ -315,8 +419,8 @@ impl Tx {
         } else {
             adaptive_repair_pct(self.loss_rate_pct)
         };
-        if self.congestion_guarded && n > SPARSE_TAIL_MAX_SOURCES {
-            pct = pct.min(30);
+        if n > SPARSE_TAIL_MAX_SOURCES {
+            pct = pct.min(self.bulk_fec_cap_pct as usize);
         }
         let mut early = (n * pct) / 100;
         let mut tail = (n * pct).div_ceil(100);
@@ -347,8 +451,10 @@ impl Tx {
         } else if self.loss_rate_pct >= 20 {
             tail = tail.max(2);
         }
-        if self.congestion_guarded && n > SPARSE_TAIL_MAX_SOURCES {
-            tail = tail.min((n * 30).div_ceil(100));
+        if n > SPARSE_TAIL_MAX_SOURCES && self.bulk_fec_cap_pct < super::UNBOUNDED_BULK_FEC_CAP_PCT {
+            let cap = self.bulk_fec_cap_pct as usize;
+            tail = tail.min((n * cap).div_ceil(100));
+            early = early.min(tail);
         }
         // Keep at least one repair for the batch deadline on partial bursts so a
         // short micro-burst cannot drop every copy at once.
@@ -424,7 +530,7 @@ impl Tx {
             self.batch_started = Some(now);
             self.next_tail_repair = Some(
                 now + if self.is_sparse_paced() {
-                    SPARSE_TAIL_STEP
+                    self.sparse_offset_for(1)
                 } else {
                     BATCH_DELAY
                 },
@@ -457,12 +563,16 @@ impl Tx {
                 if self.batch_repairs >= tail {
                     (tail, true)
                 } else {
-                    // Pace one repair per SPARSE_TAIL_STEP so a 15-45ms router queue
-                    // micro-burst cannot drop all copies at once.
+                    // Pace tail repairs with non-uniform geometric time diversity so
+                    // early copy repairs random drops fast while later copies bridge
+                    // 30-65ms correlated burst blackouts.
                     let next_total = (self.batch_repairs + 1).min(tail);
                     let done = next_total >= tail;
                     if !done {
-                        self.next_tail_repair = Some(now + SPARSE_TAIL_STEP);
+                        let paced_idx = next_total.saturating_sub(early).max(1) + 1;
+                        let anchor = self.batch_started.unwrap_or(now);
+                        let target = anchor + self.sparse_offset_for(paced_idx);
+                        self.next_tail_repair = Some(target.max(now + Duration::from_millis(1)));
                     }
                     (next_total, done)
                 }

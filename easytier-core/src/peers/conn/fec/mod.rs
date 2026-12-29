@@ -44,6 +44,34 @@ const INCOMING_NACK_LIMIT: usize = 64;
 const OWD_BUCKET_DURATION: Duration = Duration::from_secs(30);
 const OWD_BUCKETS: usize = 4;
 const CLEAN_NACK_QUIET_WINDOW: Duration = Duration::from_secs(6);
+const MIN_RTT_REANCHOR_WINDOW: Duration = Duration::from_secs(10);
+const UNBOUNDED_BULK_FEC_CAP_PCT: u32 = 200;
+
+/// Active policer system-identification state machine (adapted from tcp_elastic_fec
+/// EFEC_GUARD and upgraded with dual-ended exact one-way wire loss & delivery rate).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GuardState {
+    Normal,
+    /// Temporarily drop bulk FEC to 0% for 2 feedback rounds to separate drop
+    /// policers (loss collapses) from exogenous backbone loss (loss persists).
+    ProbingPolicer {
+        pre_probe_loss: u8,
+        rounds: u8,
+    },
+    /// Confirmed drop policer or deep standing queue: bound bulk FEC to `bulk_cap_pct`
+    /// (0% for clean policers, or conservative exogenous floor for mixed policer+loss)
+    /// with exponential re-probe backoff.
+    PolicerGuarded {
+        bulk_cap_pct: u32,
+        backoff_rounds: u8,
+        rounds_in_guard: u8,
+    },
+    /// Downward 0%-FEC probe confirmed exogenous wire loss; allow full adaptive RLNC.
+    ExogenousVerified {
+        verified_loss: u8,
+        rounds_left: u8,
+    },
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RemoteFeedback {
@@ -818,6 +846,15 @@ struct State {
     harq_timings: HarqTimings,
     baseline_rtt_ms: u32,
     latest_rtt_ms: u32,
+    min_rtt_ms: u32,
+    min_rtt_updated_at: Option<Instant>,
+    owd_squeue_ms: u32,
+    owd_var_ms: u32,
+    owd_samples: u32,
+    rtt_inflated_cnt: u8,
+    guard_state: GuardState,
+    policer_backoff_level: u8,
+    prev_rx_rate_8k: u16,
     feedback_headroom_pct: u32,
     last_feedback_at: Option<Instant>,
     last_data_at: Option<Instant>,
@@ -876,6 +913,7 @@ pub(crate) struct PeerConnFec {
     v2_enabled: AtomicBool,
     confirmed_clean: AtomicBool,
     congestion_guarded: AtomicBool,
+    bulk_fec_cap_pct: AtomicU32,
 }
 
 impl PeerConnFec {
@@ -917,6 +955,15 @@ impl PeerConnFec {
                 harq_timings: harq_timings(0, 0),
                 baseline_rtt_ms: 0,
                 latest_rtt_ms: 0,
+                min_rtt_ms: 0,
+                min_rtt_updated_at: None,
+                owd_squeue_ms: 0,
+                owd_var_ms: 0,
+                owd_samples: 0,
+                rtt_inflated_cnt: 0,
+                guard_state: GuardState::Normal,
+                policer_backoff_level: 0,
+                prev_rx_rate_8k: 0,
                 feedback_headroom_pct: 0,
                 last_feedback_at: None,
                 last_data_at: None,
@@ -942,6 +989,7 @@ impl PeerConnFec {
             v2_enabled: AtomicBool::new(false),
             confirmed_clean: AtomicBool::new(false),
             congestion_guarded: AtomicBool::new(false),
+            bulk_fec_cap_pct: AtomicU32::new(UNBOUNDED_BULK_FEC_CAP_PCT),
         }
     }
 
@@ -1012,10 +1060,41 @@ impl PeerConnFec {
         self.srtt_ms.store(srtt_ms, Ordering::Relaxed);
         self.rttvar_ms.store(rttvar_ms, Ordering::Relaxed);
         let recovery_ms = (srtt_ms.saturating_mul(3)).clamp(400, 1200);
+        let now = Instant::now();
+        let latest_ms = latest_rtt_us / 1000;
+        let baseline_ms = baseline_us / 1000;
         let mut state = self.state.lock();
         state.harq_timings = harq_timings(srtt_ms, rttvar_ms);
-        state.baseline_rtt_ms = baseline_us / 1000;
-        state.latest_rtt_ms = latest_rtt_us / 1000;
+        state.baseline_rtt_ms = baseline_ms;
+        state.latest_rtt_ms = latest_ms;
+        // Anti-ratchet min_rtt tracking: always adopt lower propagation floor;
+        // only re-anchor upward when the queue is not inflated or after expiry
+        // on idle links so sustained standing queues cannot drag min_rtt upward.
+        // PeerConnPinger already maintains a 5-minute rolling minimum in baseline_ms;
+        // anchor min_rtt_ms to it directly when present (handling real route shifts
+        // cleanly without ratcheting under short standing queues), and fall back to a
+        // 10s anti-ratchet window only when baseline_ms is unavailable.
+        if baseline_ms > 0 {
+            state.min_rtt_ms = if latest_ms > 0 {
+                baseline_ms.min(latest_ms)
+            } else {
+                baseline_ms
+            };
+            state.min_rtt_updated_at = Some(now);
+        } else {
+            let sample_floor = if latest_ms > 0 { latest_ms } else { srtt_ms };
+            let expired = state
+                .min_rtt_updated_at
+                .is_some_and(|at| now.saturating_duration_since(at) >= MIN_RTT_REANCHOR_WINDOW);
+            let idle = self.tx_pps.load(Ordering::Relaxed) < 50;
+            if state.min_rtt_ms == 0
+                || (sample_floor > 0 && sample_floor <= state.min_rtt_ms)
+                || (expired && idle && state.rtt_inflated_cnt == 0 && sample_floor > 0)
+            {
+                state.min_rtt_ms = sample_floor;
+                state.min_rtt_updated_at = Some(now);
+            }
+        }
         if let Some(rx) = state.rx.as_mut() {
             rx.decoder
                 .set_recovery_lifetime(Duration::from_millis(recovery_ms as u64));
@@ -1038,6 +1117,17 @@ impl PeerConnFec {
 
     pub(super) fn congestion_guarded(&self) -> bool {
         self.congestion_guarded.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn bulk_fec_cap_pct(&self) -> u32 {
+        self.bulk_fec_cap_pct.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn srtt_and_var_ms(&self) -> (u32, u32) {
+        (
+            self.srtt_ms.load(Ordering::Relaxed),
+            self.rttvar_ms.load(Ordering::Relaxed),
+        )
     }
 
     pub(super) fn harq_timings(&self) -> HarqTimings {
@@ -1119,59 +1209,328 @@ impl PeerConnFec {
             && !recent_nack;
         self.confirmed_clean.store(clean, Ordering::Relaxed);
         let tx_pps = self.tx_pps.load(Ordering::Relaxed);
-        let queue_delay_ms = state.latest_rtt_ms.saturating_sub(state.baseline_rtt_ms);
-        let bulk_tx = tx_pps >= 100;
-        let severe_bloat = state.baseline_rtt_ms > 0
+        let srtt_ms = self.srtt_ms.load(Ordering::Relaxed);
+        let rttvar_ms = self.rttvar_ms.load(Ordering::Relaxed);
+        let min_rtt_ms = if state.min_rtt_ms > 0 {
+            state.min_rtt_ms
+        } else {
+            state.baseline_rtt_ms
+        };
+        let bulk_tx = tx_pps >= 80;
+
+        // Track forward-only OWD standing queue when v2 telemetry is available.
+        if fb.has_v2 {
+            let q = fb.owd_queue_ms as u32;
+            if state.owd_samples == 0 {
+                state.owd_squeue_ms = q;
+                state.owd_var_ms = (q / 2).min(50);
+            } else {
+                let diff = state.owd_squeue_ms.abs_diff(q);
+                state.owd_var_ms = (state.owd_var_ms.saturating_mul(3).saturating_add(diff)) / 4;
+                state.owd_squeue_ms = (state.owd_squeue_ms.saturating_mul(3).saturating_add(q)) / 4;
+            }
+            state.owd_samples = state.owd_samples.saturating_add(1);
+        }
+
+        // Scale-free 3-sigma standing-queue detector:
+        // Random physical delay jitter inflates rttvar/owd_var proportionally so
+        // squeue <= 3*var stays FALSE, while a standing bottleneck queue lifts the
+        // mean above min_rtt + 3*var and triggers cleanly across LAN..satellite RTTs.
+        let rtt_margin = min_rtt_ms
+            .max(rttvar_ms.saturating_mul(3))
+            .max(50);
+        let rtt_3sigma_inflated =
+            min_rtt_ms > 0 && srtt_ms > min_rtt_ms.saturating_add(rtt_margin);
+        let owd_3sigma_inflated = fb.has_v2 && state.owd_samples >= 2 && {
+            let owd_margin = min_rtt_ms
+                .max(state.owd_var_ms.saturating_mul(3))
+                .max(50);
+            state.owd_squeue_ms > owd_margin
+        };
+        let queue_inflated = if fb.has_v2 && state.owd_samples >= 2 {
+            owd_3sigma_inflated
+        } else {
+            rtt_3sigma_inflated
+        };
+        if queue_inflated {
+            state.rtt_inflated_cnt = state.rtt_inflated_cnt.saturating_add(1).min(7);
+        } else {
+            state.rtt_inflated_cnt = 0;
+        }
+
+        let queue_delay_ms = state.latest_rtt_ms.saturating_sub(min_rtt_ms);
+        let severe_bloat = min_rtt_ms > 0
             && queue_delay_ms >= 150
-            && state.latest_rtt_ms >= state.baseline_rtt_ms.saturating_mul(3);
-        let moderate_bloat = state.baseline_rtt_ms > 0
-            && queue_delay_ms >= 80
-            && state.latest_rtt_ms >= state.baseline_rtt_ms.saturating_mul(2);
+            && state.latest_rtt_ms >= min_rtt_ms.saturating_mul(3)
+            && srtt_ms > min_rtt_ms.saturating_add(rttvar_ms.saturating_mul(2));
+        let standing_bloat = severe_bloat || state.rtt_inflated_cnt >= 2;
+        // Simultaneous standing forward queue and active wire drops reliably identify
+        // FIFO/TBF tail-drop bottlenecks (unlike pure random/Gilbert loss or pure jitter).
+        let tail_drop_bloat = fb.has_v2
+            && state.owd_samples >= 2
+            && wire_loss_pct >= 8
+            && state.owd_squeue_ms >= (min_rtt_ms / 2).max(40);
+
         let fec_backfired = state.prev_feedback.is_some_and(|(pw, pr, pe)| {
             pe > pw as u32
                 && wire_loss_pct >= pw.saturating_add(5)
                 && residual_loss_pct >= pr
                 && residual_loss_pct > 0
         });
+        // Relative jump prevents natural Gilbert burst variance (e.g. 24% -> 32%)
+        // from tripping policer_cliff while still catching genuine cliffs (0->18%, 10->25%).
         let policer_cliff = state.prev_feedback.is_some_and(|(pw, _, _)| {
             wire_loss_pct >= 15
-                && wire_loss_pct >= pw.saturating_add(8)
+                && wire_loss_pct >= pw.saturating_add(10)
+                && (wire_loss_pct as u32) * 2 >= (pw as u32) * 3
                 && residual_loss_pct > 0
         });
-        if bulk_tx && (fec_backfired || policer_cliff) {
-            state.backfire_streak = state.backfire_streak.saturating_add(1);
-        } else if !bulk_tx || residual_loss_pct == 0 || wire_loss_pct < 15 {
+        // After an initial cliff/backfire jump, a steady-state FEC-masked policer plateaus
+        // instead of rising every round; count persistent elevated loss under active headroom.
+        let sustained_backfire_plateau = state.backfire_streak >= 1
+            && wire_loss_pct >= 18
+            && residual_loss_pct > 0
+            && state
+                .prev_feedback
+                .is_some_and(|(pw, _, pe)| pe > pw as u32);
+        let rate_collapsed = fb.has_v2
+            && state.prev_rx_rate_8k >= 40
+            && fb.rx_rate_8k > 0
+            && (fb.rx_rate_8k as u32) * 10 <= (state.prev_rx_rate_8k as u32) * 7
+            && wire_loss_pct >= 12;
+
+        if bulk_tx
+            && (fec_backfired || policer_cliff || sustained_backfire_plateau || rate_collapsed)
+        {
+            state.backfire_streak = state.backfire_streak.saturating_add(1).min(7);
+        } else if !bulk_tx || (residual_loss_pct == 0 && wire_loss_pct < 15) {
             state.backfire_streak = 0;
         }
         let shallow_collapse = state.backfire_streak >= 2;
-        let was_guarded = self.congestion_guarded.load(Ordering::Relaxed);
-        let guarded = if bulk_tx
-            && (severe_bloat || (moderate_bloat && fec_backfired) || shallow_collapse)
-        {
+
+        // Active Policer System Identification (v2) + backward-compatible guard (v1).
+        // Never abort an in-progress ProbingPolicer on transient rate dips (which happen
+        // naturally when an exogenous-loss TCP flow loses cwnd at 0% FEC) so the probe
+        // completes and transitions cleanly to ExogenousVerified instead of looping.
+        let keep_probing = fb.has_v2
+            && matches!(state.guard_state, GuardState::ProbingPolicer { .. })
+            && (tx_pps >= 10 || wire_loss_pct > 0);
+        let (guarded, bulk_cap_pct) = if !bulk_tx && !keep_probing {
             state.guard_clear_streak = 0;
-            true
-        } else if !bulk_tx {
-            state.guard_clear_streak = 0;
-            false
-        } else if !severe_bloat && !shallow_collapse && queue_delay_ms < 60 && residual_loss_pct == 0
-        {
-            if wire_loss_pct < 15 {
-                state.guard_clear_streak = 0;
-                false
-            } else {
-                state.guard_clear_streak = state.guard_clear_streak.saturating_add(1);
-                if state.guard_clear_streak >= 3 {
-                    state.guard_clear_streak = 0;
-                    false
-                } else {
-                    was_guarded
+            if matches!(
+                state.guard_state,
+                GuardState::ProbingPolicer { .. } | GuardState::PolicerGuarded { .. }
+            ) {
+                state.guard_state = GuardState::Normal;
+            }
+            (false, UNBOUNDED_BULK_FEC_CAP_PCT)
+        } else if fb.has_v2 {
+            match state.guard_state {
+                GuardState::ProbingPolicer {
+                    pre_probe_loss,
+                    rounds,
+                } => {
+                    let next_rounds = rounds.saturating_add(1);
+                    if next_rounds < 2 {
+                        // Round 1 drains in-flight pre-probe FEC and rotates the 1s bucket;
+                        // round 2 measures 100% pure post-probe wire loss.
+                        state.guard_state = GuardState::ProbingPolicer {
+                            pre_probe_loss,
+                            rounds: next_rounds,
+                        };
+                        (true, 0)
+                    } else if wire_loss_pct < 5
+                        || (wire_loss_pct < 8 && wire_loss_pct * 2 <= pre_probe_loss)
+                    {
+                        // Loss collapsed to ~0 at 0% bulk FEC -> confirmed clean drop policer / tail-drop!
+                        state.policer_backoff_level =
+                            state.policer_backoff_level.saturating_add(1).min(3);
+                        let backoff = 4u8 << state.policer_backoff_level;
+                        state.guard_state = GuardState::PolicerGuarded {
+                            bulk_cap_pct: 0,
+                            backoff_rounds: backoff,
+                            rounds_in_guard: 0,
+                        };
+                        state.backfire_streak = 0;
+                        (true, 0)
+                    } else if wire_loss_pct.saturating_add(8) <= pre_probe_loss
+                        && (wire_loss_pct as u32) * 10 <= (pre_probe_loss as u32) * 6
+                    {
+                        // Mixed policer + exogenous loss (e.g. 30M policer + 10% wire loss):
+                        // cap bulk FEC tightly to the post-probe exogenous floor so we shield
+                        // exogenous drops without re-triggering the policer cliff.
+                        // Shannon-aware exogenous floor: 1.25 * p / (1 - p) + 5%, staying
+                        // above erasure capacity for any exogenous loss without re-triggering
+                        // the policer cliff (10% -> 19%, 15% -> 27%, 20% -> 37%).
+                        let p_exog = (wire_loss_pct as u32).min(45);
+                        let exog_cap = ((p_exog * 125).div_ceil(100 - p_exog) + 5).min(60);
+                        state.policer_backoff_level =
+                            state.policer_backoff_level.saturating_add(1).min(3);
+                        let backoff = 6u8 << state.policer_backoff_level;
+                        state.guard_state = GuardState::PolicerGuarded {
+                            bulk_cap_pct: exog_cap,
+                            backoff_rounds: backoff,
+                            rounds_in_guard: 0,
+                        };
+                        state.backfire_streak = 0;
+                        (true, exog_cap)
+                    } else {
+                        // Loss stayed high at 0% bulk FEC -> confirmed exogenous backbone loss!
+                        state.policer_backoff_level = 0;
+                        state.backfire_streak = 0;
+                        state.guard_state = GuardState::ExogenousVerified {
+                            verified_loss: wire_loss_pct,
+                            rounds_left: 24,
+                        };
+                        (false, UNBOUNDED_BULK_FEC_CAP_PCT)
+                    }
+                }
+                GuardState::PolicerGuarded {
+                    bulk_cap_pct,
+                    backoff_rounds,
+                    rounds_in_guard,
+                } => {
+                    let next_r = rounds_in_guard.saturating_add(1);
+                    if standing_bloat {
+                        state.guard_clear_streak = 0;
+                        let cap = if wire_loss_pct == 0 {
+                            0
+                        } else {
+                            bulk_cap_pct.min(20)
+                        };
+                        state.guard_state = GuardState::PolicerGuarded {
+                            bulk_cap_pct: cap,
+                            backoff_rounds,
+                            rounds_in_guard: 0,
+                        };
+                        (true, cap)
+                    } else if wire_loss_pct < 3 && residual_loss_pct == 0 && !queue_inflated {
+                        state.guard_clear_streak = state.guard_clear_streak.saturating_add(1);
+                        if state.guard_clear_streak >= 2 {
+                            state.guard_clear_streak = 0;
+                            state.guard_state = GuardState::Normal;
+                            (false, UNBOUNDED_BULK_FEC_CAP_PCT)
+                        } else {
+                            (true, bulk_cap_pct)
+                        }
+                    } else if next_r >= backoff_rounds {
+                        state.guard_clear_streak = 0;
+                        state.guard_state = GuardState::Normal;
+                        (false, UNBOUNDED_BULK_FEC_CAP_PCT)
+                    } else {
+                        state.guard_clear_streak = 0;
+                        state.guard_state = GuardState::PolicerGuarded {
+                            bulk_cap_pct,
+                            backoff_rounds,
+                            rounds_in_guard: next_r,
+                        };
+                        (true, bulk_cap_pct)
+                    }
+                }
+                GuardState::ExogenousVerified {
+                    verified_loss,
+                    rounds_left,
+                } => {
+                    if tail_drop_bloat || (standing_bloat && wire_loss_pct >= 5) {
+                        state.guard_state = GuardState::ProbingPolicer {
+                            pre_probe_loss: wire_loss_pct,
+                            rounds: 0,
+                        };
+                        (true, 0)
+                    } else if standing_bloat {
+                        state.guard_state = GuardState::PolicerGuarded {
+                            bulk_cap_pct: 0,
+                            backoff_rounds: 6,
+                            rounds_in_guard: 0,
+                        };
+                        (true, 0)
+                    } else if rate_collapsed
+                        || (shallow_collapse
+                            && wire_loss_pct >= verified_loss.saturating_add(15))
+                    {
+                        state.guard_state = GuardState::ProbingPolicer {
+                            pre_probe_loss: wire_loss_pct,
+                            rounds: 0,
+                        };
+                        (true, 0)
+                    } else if rounds_left <= 1 {
+                        state.guard_state = GuardState::Normal;
+                        (false, UNBOUNDED_BULK_FEC_CAP_PCT)
+                    } else {
+                        state.guard_state = GuardState::ExogenousVerified {
+                            verified_loss,
+                            rounds_left: rounds_left - 1,
+                        };
+                        (false, UNBOUNDED_BULK_FEC_CAP_PCT)
+                    }
+                }
+                GuardState::Normal => {
+                    // Policer fixed-point breaker (mirrors tcp_elastic_fec v1.1.0):
+                    // if unverified high-rate bulk loss persists, run one clean 0%-bulk-FEC
+                    // downward probe to separate drop policers / tail-drop from exogenous loss.
+                    let unverified_high_bulk_loss = tx_pps >= 180
+                        && wire_loss_pct >= 28
+                        && residual_loss_pct >= 5
+                        && state.prev_feedback.is_some();
+                    if tail_drop_bloat || (standing_bloat && wire_loss_pct >= 5) {
+                        state.guard_state = GuardState::ProbingPolicer {
+                            pre_probe_loss: wire_loss_pct,
+                            rounds: 0,
+                        };
+                        (true, 0)
+                    } else if standing_bloat {
+                        state.guard_state = GuardState::PolicerGuarded {
+                            bulk_cap_pct: 0,
+                            backoff_rounds: 6,
+                            rounds_in_guard: 0,
+                        };
+                        (true, 0)
+                    } else if shallow_collapse || rate_collapsed || unverified_high_bulk_loss {
+                        state.guard_state = GuardState::ProbingPolicer {
+                            pre_probe_loss: wire_loss_pct,
+                            rounds: 0,
+                        };
+                        (true, 0)
+                    } else {
+                        if state.policer_backoff_level > 0 && residual_loss_pct == 0 {
+                            state.policer_backoff_level -= 1;
+                        }
+                        (false, UNBOUNDED_BULK_FEC_CAP_PCT)
+                    }
                 }
             }
         } else {
-            state.guard_clear_streak = 0;
-            was_guarded
+            // v1 fallback (no OWD/rx_rate telemetry): use 3-sigma + severe_bloat + 2-streak backfire.
+            let was_guarded = self.congestion_guarded.load(Ordering::Relaxed);
+            let g = if severe_bloat || (standing_bloat && fec_backfired) || shallow_collapse {
+                state.guard_clear_streak = 0;
+                true
+            } else if !severe_bloat && !shallow_collapse && !queue_inflated && residual_loss_pct == 0
+            {
+                if wire_loss_pct < 15 {
+                    state.guard_clear_streak = 0;
+                    false
+                } else {
+                    state.guard_clear_streak = state.guard_clear_streak.saturating_add(1);
+                    if state.guard_clear_streak >= 3 {
+                        state.guard_clear_streak = 0;
+                        false
+                    } else {
+                        was_guarded
+                    }
+                }
+            } else {
+                state.guard_clear_streak = 0;
+                was_guarded
+            };
+            (g, if g { 30 } else { UNBOUNDED_BULK_FEC_CAP_PCT })
         };
+
+        if fb.has_v2 && fb.rx_rate_8k > 0 {
+            state.prev_rx_rate_8k = fb.rx_rate_8k;
+        }
         self.congestion_guarded.store(guarded, Ordering::Relaxed);
+        self.bulk_fec_cap_pct.store(bulk_cap_pct, Ordering::Relaxed);
 
         let effective = if guarded {
             state.feedback_headroom_pct = 0;

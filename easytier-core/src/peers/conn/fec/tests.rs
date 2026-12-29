@@ -1059,3 +1059,224 @@ fn clean_link_drops_proactive_fec_to_zero_and_wakes_on_nack() {
     assert!(!fec.confirmed_clean());
     assert!(fec.loss_rate_pct() >= 5);
 }
+
+#[test]
+fn v2_active_policer_identification_separates_policer_mixed_and_exogenous() {
+    let make_v2 = || {
+        let fec = PeerConnFec::new(
+            &Flags {
+                enable_udp_fec: true,
+                ..Default::default()
+            },
+            None,
+        );
+        fec.set_remote_features(&[
+            FEATURE.to_owned(),
+            super::FEEDBACK_FEATURE.to_owned(),
+            super::HARQ_FEATURE.to_owned(),
+            super::V2_FEATURE.to_owned(),
+        ]);
+        fec.set_tx_pps(400);
+        fec.update_rtt_estimate(60_000, 5_000, 55_000, 60_000);
+        fec
+    };
+    let t0 = Instant::now();
+
+    // Case A: Clean drop policer (E9) -> 0% bulk FEC after 2-round probe collapses loss.
+    let fec_policer = make_v2();
+    fec_policer.apply_remote_feedback_v2(
+        super::RemoteFeedback { wire_loss_pct: 5, residual_loss_pct: 2, max_burst_loss: 2, owd_queue_ms: 4, rx_rate_8k: 400, has_v2: true },
+        t0,
+    );
+    // Rate collapses & loss spikes -> triggers ProbingPolicer (bulk cap = 0%)
+    fec_policer.apply_remote_feedback_v2(
+        super::RemoteFeedback { wire_loss_pct: 30, residual_loss_pct: 12, max_burst_loss: 4, owd_queue_ms: 6, rx_rate_8k: 180, has_v2: true },
+        t0 + Duration::from_secs(1),
+    );
+    assert!(fec_policer.congestion_guarded());
+    assert_eq!(fec_policer.bulk_fec_cap_pct(), 0);
+    // Round 1 drain + Round 2 clean measurement -> wire loss collapses to 2% -> confirmed policer!
+    fec_policer.apply_remote_feedback_v2(
+        super::RemoteFeedback { wire_loss_pct: 8, residual_loss_pct: 2, max_burst_loss: 1, owd_queue_ms: 3, rx_rate_8k: 180, has_v2: true },
+        t0 + Duration::from_secs(2),
+    );
+    fec_policer.apply_remote_feedback_v2(
+        super::RemoteFeedback { wire_loss_pct: 2, residual_loss_pct: 0, max_burst_loss: 0, owd_queue_ms: 2, rx_rate_8k: 185, has_v2: true },
+        t0 + Duration::from_secs(3),
+    );
+    assert!(fec_policer.congestion_guarded());
+    assert_eq!(fec_policer.bulk_fec_cap_pct(), 0);
+
+    // Case B: Mixed policer + 10% exogenous loss (E4) -> loss drops 42% -> 10% during probe
+    // -> caps bulk FEC tightly to exogenous floor (<= 25%) instead of 100% or 0%.
+    let fec_mixed = make_v2();
+    fec_mixed.apply_remote_feedback_v2(
+        super::RemoteFeedback { wire_loss_pct: 10, residual_loss_pct: 2, max_burst_loss: 2, owd_queue_ms: 5, rx_rate_8k: 350, has_v2: true },
+        t0,
+    );
+    fec_mixed.apply_remote_feedback_v2(
+        super::RemoteFeedback { wire_loss_pct: 42, residual_loss_pct: 14, max_burst_loss: 5, owd_queue_ms: 8, rx_rate_8k: 210, has_v2: true },
+        t0 + Duration::from_secs(1),
+    );
+    assert_eq!(fec_mixed.bulk_fec_cap_pct(), 0);
+    fec_mixed.apply_remote_feedback_v2(
+        super::RemoteFeedback { wire_loss_pct: 15, residual_loss_pct: 3, max_burst_loss: 2, owd_queue_ms: 4, rx_rate_8k: 240, has_v2: true },
+        t0 + Duration::from_secs(2),
+    );
+    fec_mixed.apply_remote_feedback_v2(
+        super::RemoteFeedback { wire_loss_pct: 10, residual_loss_pct: 1, max_burst_loss: 1, owd_queue_ms: 4, rx_rate_8k: 245, has_v2: true },
+        t0 + Duration::from_secs(3),
+    );
+    assert!(fec_mixed.congestion_guarded());
+    assert!((10..=25).contains(&fec_mixed.bulk_fec_cap_pct()));
+
+    // Case C: Pure exogenous backbone loss (E5) -> stays 28% at 0% bulk FEC -> ExogenousVerified
+    // immediately restores unbounded RLNC!
+    let fec_exog = make_v2();
+    fec_exog.apply_remote_feedback_v2(
+        super::RemoteFeedback { wire_loss_pct: 12, residual_loss_pct: 3, max_burst_loss: 3, owd_queue_ms: 5, rx_rate_8k: 400, has_v2: true },
+        t0,
+    );
+    fec_exog.apply_remote_feedback_v2(
+        super::RemoteFeedback { wire_loss_pct: 30, residual_loss_pct: 10, max_burst_loss: 6, owd_queue_ms: 6, rx_rate_8k: 250, has_v2: true },
+        t0 + Duration::from_secs(1),
+    );
+    assert_eq!(fec_exog.bulk_fec_cap_pct(), 0);
+    fec_exog.apply_remote_feedback_v2(
+        super::RemoteFeedback { wire_loss_pct: 28, residual_loss_pct: 28, max_burst_loss: 6, owd_queue_ms: 5, rx_rate_8k: 240, has_v2: true },
+        t0 + Duration::from_secs(2),
+    );
+    fec_exog.apply_remote_feedback_v2(
+        super::RemoteFeedback { wire_loss_pct: 27, residual_loss_pct: 27, max_burst_loss: 6, owd_queue_ms: 5, rx_rate_8k: 240, has_v2: true },
+        t0 + Duration::from_secs(3),
+    );
+    assert!(!fec_exog.congestion_guarded());
+    assert_eq!(fec_exog.bulk_fec_cap_pct(), super::UNBOUNDED_BULK_FEC_CAP_PCT);
+}
+
+#[test]
+fn policer_probe_handles_plateau_tail_drop_and_mid_probe_rate_dip() {
+    let make_v2 = || {
+        let fec = PeerConnFec::new(
+            &Flags {
+                enable_udp_fec: true,
+                ..Default::default()
+            },
+            None,
+        );
+        fec.set_remote_features(&[
+            FEATURE.to_owned(),
+            super::FEEDBACK_FEATURE.to_owned(),
+            super::HARQ_FEATURE.to_owned(),
+            super::V2_FEATURE.to_owned(),
+        ]);
+        fec.set_tx_pps(400);
+        fec.update_rtt_estimate(80_000, 5_000, 80_000, 80_000);
+        fec
+    };
+    let t0 = Instant::now();
+
+    // 1. Single cliff (10% -> 28%) followed by a 28% plateau must trigger ProbingPolicer
+    // on the plateau round rather than getting stuck at backfire_streak == 1.
+    let fec_plateau = make_v2();
+    fec_plateau.apply_remote_feedback_v2(
+        super::RemoteFeedback { wire_loss_pct: 10, residual_loss_pct: 2, max_burst_loss: 1, owd_queue_ms: 4, rx_rate_8k: 300, has_v2: true },
+        t0,
+    );
+    fec_plateau.apply_remote_feedback_v2(
+        super::RemoteFeedback { wire_loss_pct: 28, residual_loss_pct: 5, max_burst_loss: 2, owd_queue_ms: 5, rx_rate_8k: 300, has_v2: true },
+        t0 + Duration::from_secs(1),
+    );
+    fec_plateau.apply_remote_feedback_v2(
+        super::RemoteFeedback { wire_loss_pct: 28, residual_loss_pct: 4, max_burst_loss: 2, owd_queue_ms: 5, rx_rate_8k: 300, has_v2: true },
+        t0 + Duration::from_secs(2),
+    );
+    assert!(fec_plateau.congestion_guarded());
+    assert_eq!(fec_plateau.bulk_fec_cap_pct(), 0);
+
+    // 2. If tx_pps dips below 80 mid-probe on a 25% exogenous link, the probe must still
+    // finish and unlock ExogenousVerified instead of resetting to Normal in a loop.
+    let fec_dip = make_v2();
+    fec_dip.apply_remote_feedback_v2(
+        super::RemoteFeedback { wire_loss_pct: 10, residual_loss_pct: 2, max_burst_loss: 2, owd_queue_ms: 4, rx_rate_8k: 300, has_v2: true },
+        t0,
+    );
+    fec_dip.apply_remote_feedback_v2(
+        super::RemoteFeedback { wire_loss_pct: 35, residual_loss_pct: 12, max_burst_loss: 5, owd_queue_ms: 5, rx_rate_8k: 180, has_v2: true },
+        t0 + Duration::from_secs(1),
+    );
+    assert_eq!(fec_dip.bulk_fec_cap_pct(), 0);
+    // TCP RTO dips tx_pps below 80 during probe rounds 1 and 2 while 25% exogenous loss persists.
+    fec_dip.set_tx_pps(30);
+    fec_dip.apply_remote_feedback_v2(
+        super::RemoteFeedback { wire_loss_pct: 26, residual_loss_pct: 24, max_burst_loss: 5, owd_queue_ms: 4, rx_rate_8k: 40, has_v2: true },
+        t0 + Duration::from_secs(2),
+    );
+    fec_dip.apply_remote_feedback_v2(
+        super::RemoteFeedback { wire_loss_pct: 25, residual_loss_pct: 24, max_burst_loss: 5, owd_queue_ms: 4, rx_rate_8k: 40, has_v2: true },
+        t0 + Duration::from_secs(3),
+    );
+    assert!(!fec_dip.congestion_guarded());
+    assert_eq!(fec_dip.bulk_fec_cap_pct(), super::UNBOUNDED_BULK_FEC_CAP_PCT);
+
+    // 3. Simultaneous standing forward queue + wire drops (tail-drop bottleneck) probes to 0%
+    // and locks bulk_cap_pct == 0 once tail-drop loss collapses.
+    let fec_td = make_v2();
+    fec_td.apply_remote_feedback_v2(
+        super::RemoteFeedback { wire_loss_pct: 0, residual_loss_pct: 0, max_burst_loss: 0, owd_queue_ms: 95, rx_rate_8k: 500, has_v2: true },
+        t0,
+    );
+    fec_td.apply_remote_feedback_v2(
+        super::RemoteFeedback { wire_loss_pct: 18, residual_loss_pct: 4, max_burst_loss: 3, owd_queue_ms: 105, rx_rate_8k: 480, has_v2: true },
+        t0 + Duration::from_secs(1),
+    );
+    assert_eq!(fec_td.bulk_fec_cap_pct(), 0);
+    fec_td.apply_remote_feedback_v2(
+        super::RemoteFeedback { wire_loss_pct: 4, residual_loss_pct: 0, max_burst_loss: 1, owd_queue_ms: 40, rx_rate_8k: 480, has_v2: true },
+        t0 + Duration::from_secs(2),
+    );
+    fec_td.apply_remote_feedback_v2(
+        super::RemoteFeedback { wire_loss_pct: 0, residual_loss_pct: 0, max_burst_loss: 0, owd_queue_ms: 10, rx_rate_8k: 490, has_v2: true },
+        t0 + Duration::from_secs(3),
+    );
+    assert!(fec_td.congestion_guarded());
+    assert_eq!(fec_td.bulk_fec_cap_pct(), 0);
+}
+
+#[test]
+fn three_sigma_queue_ignores_physical_jitter_and_geometric_spacing_stretches_on_bursts() {
+    let fec = PeerConnFec::new(
+        &Flags {
+            enable_udp_fec: true,
+            ..Default::default()
+        },
+        None,
+    );
+    fec.set_remote_features(&[
+        FEATURE.to_owned(),
+        super::FEEDBACK_FEATURE.to_owned(),
+        super::HARQ_FEATURE.to_owned(),
+        super::V2_FEATURE.to_owned(),
+    ]);
+    fec.set_tx_pps(400);
+    // High physical jitter (min=30ms, srtt=110ms, rttvar=50ms -> 3*var=150ms > 80ms excess):
+    // must NOT falsely trip standing-queue congestion guard!
+    fec.update_rtt_estimate(110_000, 50_000, 30_000, 140_000);
+    let t0 = Instant::now();
+    for i in 0..4u64 {
+        let q = if i % 2 == 0 { 10 } else { 110 };
+        fec.apply_remote_feedback_v2(
+            super::RemoteFeedback { wire_loss_pct: 0, residual_loss_pct: 0, max_burst_loss: 0, owd_queue_ms: q, rx_rate_8k: 300, has_v2: true },
+            t0 + Duration::from_secs(i),
+        );
+    }
+    assert!(!fec.congestion_guarded());
+
+    // Geometric spacing: compact on LAN/normal, stretches >= 50ms under burst blackout.
+    let lan_1 = super::send::geometric_copy_offset(1, 2, 1, 0);
+    assert!(lan_1 <= Duration::from_millis(2));
+    let wan_norm_2 = super::send::geometric_copy_offset(2, 60, 5, 1);
+    let wan_burst_2 = super::send::geometric_copy_offset(2, 60, 5, 8);
+    assert!(wan_norm_2 <= Duration::from_millis(20));
+    assert!(wan_burst_2 >= Duration::from_millis(50), "wan_burst_2={wan_burst_2:?}");
+}

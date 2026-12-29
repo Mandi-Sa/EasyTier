@@ -172,7 +172,10 @@ async fn writer<F: TunnelFilter + 'static>(
             tx.set_source_lifetime(fec.source_lifetime());
             fec.set_tx_pps(tx.recent_tx_pps());
             tx.set_harq_timings(fec.harq_timings());
+            let (srtt_ms, rttvar_ms) = fec.srtt_and_var_ms();
+            tx.set_rtt_ms(srtt_ms, rttvar_ms);
             tx.set_congestion_guarded(fec.congestion_guarded());
+            tx.set_bulk_fec_cap_pct(fec.bulk_fec_cap_pct());
             if phase == Phase::Active {
                 if harq {
                     for (base_id, bitmap) in fec.take_incoming_nacks() {
