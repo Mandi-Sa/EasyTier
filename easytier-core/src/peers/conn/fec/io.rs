@@ -361,6 +361,59 @@ async fn writer<F: TunnelFilter + 'static>(
     let _ = timeout(Duration::from_secs(5), sink.close()).await;
 }
 
+/// RFC 6040 / RFC 3168 inner-packet ECN CE marking on decrypted tunnel egress.
+/// Only marks packets that already advertise ECT(0) or ECT(1); never touches Not-ECT
+/// or non-Data packets, and updates the IPv4 header checksum incrementally (RFC 1624).
+pub(super) fn try_mark_ip_ecn_ce(packet: &mut ZCPacket) -> bool {
+    let Some(hdr) = packet.peer_manager_header() else {
+        return false;
+    };
+    if hdr.packet_type != PacketType::Data as u8 || hdr.is_encrypted() {
+        return false;
+    }
+    let payload = packet.mut_payload();
+    let Some(&first) = payload.first() else {
+        return false;
+    };
+    match first >> 4 {
+        4 => {
+            if payload.len() < 20 {
+                return false;
+            }
+            let old_tos = payload[1];
+            let ecn = old_tos & 0x03;
+            if ecn != 0x01 && ecn != 0x02 {
+                return false;
+            }
+            let new_tos = old_tos | 0x03;
+            payload[1] = new_tos;
+            // RFC 1624 incremental 16-bit one's-complement checksum update on bytes [0..2].
+            let old_word = u16::from_be_bytes([first, old_tos]);
+            let new_word = u16::from_be_bytes([first, new_tos]);
+            let old_sum = u16::from_be_bytes([payload[10], payload[11]]);
+            let mut sum = (!old_sum as u32) + ((!old_word & 0xffff) as u32) + (new_word as u32);
+            while (sum >> 16) != 0 {
+                sum = (sum & 0xffff) + (sum >> 16);
+            }
+            let new_sum = !(sum as u16);
+            payload[10..12].copy_from_slice(&new_sum.to_be_bytes());
+            true
+        }
+        6 => {
+            if payload.len() < 40 {
+                return false;
+            }
+            let ecn = (payload[1] >> 4) & 0x03;
+            if ecn != 0x01 && ecn != 0x02 {
+                return false;
+            }
+            payload[1] |= 0x30;
+            true
+        }
+        _ => false,
+    }
+}
+
 struct ReceiveStream<F> {
     stream: Pin<Box<dyn ZCPacketStream>>,
     filter: Arc<F>,
@@ -378,10 +431,16 @@ impl<F: TunnelFilter + 'static> Stream for ReceiveStream<F> {
             if phase == Phase::Closed {
                 return Poll::Ready(None);
             }
+            let now = Instant::now();
             if phase == Phase::Active
-                && let Some(packet) = this.fec.take_received(Instant::now())
+                && let Some(packet) = this.fec.take_received(now)
             {
-                if let Some(result) = this.filter.after_received(Ok(packet)) {
+                if let Some(mut result) = this.filter.after_received(Ok(packet)) {
+                    if let Ok(ref mut pkt) = result
+                        && this.fec.should_mark_rx_ecn(now)
+                    {
+                        try_mark_ip_ecn_ce(pkt);
+                    }
                     return Poll::Ready(Some(result));
                 }
                 continue;
@@ -394,11 +453,16 @@ impl<F: TunnelFilter + 'static> Stream for ReceiveStream<F> {
                     let packet = if wire::classify(&packet) == wire::FrameKind::Plain {
                         Some(packet)
                     } else {
-                        this.fec.receive(packet, Instant::now())
+                        this.fec.receive(packet, now)
                     };
                     if let Some(packet) = packet
-                        && let Some(result) = this.filter.after_received(Ok(packet))
+                        && let Some(mut result) = this.filter.after_received(Ok(packet))
                     {
+                        if let Ok(ref mut pkt) = result
+                            && this.fec.should_mark_rx_ecn(now)
+                        {
+                            try_mark_ip_ecn_ce(pkt);
+                        }
                         return Poll::Ready(Some(result));
                     }
                 }

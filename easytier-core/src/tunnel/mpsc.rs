@@ -18,13 +18,75 @@ use tokio::{
     task::JoinHandle,
 };
 
+use std::net::IpAddr;
+
 use crate::{
     foundation::time::{Instant, timeout},
-    packet::{PacketType, ZCPacket},
+    packet::{
+        PacketType, ZCPacket,
+        ip::{IP_PROTO_TCP, parse_ip_packet},
+    },
     peers::traffic_metrics::{TrafficKind, traffic_kind},
     proto::common::TunnelInfo,
     tunnel::{Tunnel, TunnelError, ZCPacketSink, ZCPacketStream},
 };
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PureTcpAckInfo {
+    src_ip: IpAddr,
+    dst_ip: IpAddr,
+    src_port: u16,
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+}
+
+/// Strictly match a pure cumulative TCP ACK carrying zero payload, zero TCP
+/// options (so SACK blocks and TCP timestamps are never dropped), and only the
+/// ACK flag (never touching SYN/FIN/RST/PSH/URG/ECE/CWR).
+fn parse_pure_tcp_ack(packet: &ZCPacket) -> Option<PureTcpAckInfo> {
+    packet.flow_hash?;
+    let hdr = packet.peer_manager_header()?;
+    if hdr.packet_type != PacketType::Data as u8 || hdr.is_encrypted() {
+        return None;
+    }
+    let ip = parse_ip_packet(packet.payload())?;
+    if ip.is_fragment || !ip.has_valid_length || ip.protocol != IP_PROTO_TCP {
+        return None;
+    }
+    let tcp = ip.transport_payload;
+    if tcp.len() != 20 {
+        // Rejects both non-empty payloads and packets with TCP options (e.g. SACK/TS).
+        return None;
+    }
+    let doff = ((tcp[12] >> 4) as usize) * 4;
+    if doff != 20 || tcp[13] != 0x10 {
+        return None;
+    }
+    Some(PureTcpAckInfo {
+        src_ip: ip.src_ip,
+        dst_ip: ip.dst_ip,
+        src_port: u16::from_be_bytes([tcp[0], tcp[1]]),
+        dst_port: u16::from_be_bytes([tcp[2], tcp[3]]),
+        seq: u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]),
+        ack: u32::from_be_bytes([tcp[8], tcp[9], tcp[10], tcp[11]]),
+    })
+}
+
+fn can_coalesce_pure_ack(older: &ZCPacket, newer: &ZCPacket) -> bool {
+    if older.flow_hash != newer.flow_hash {
+        return false;
+    }
+    let (Some(old), Some(new)) = (parse_pure_tcp_ack(older), parse_pure_tcp_ack(newer)) else {
+        return false;
+    };
+    old.src_ip == new.src_ip
+        && old.dst_ip == new.dst_ip
+        && old.src_port == new.src_port
+        && old.dst_port == new.dst_port
+        && old.seq == new.seq
+        && (new.ack.wrapping_sub(old.ack) as i32) > 0
+}
 
 const ORDINARY_QUEUE_CAPACITY: usize = 32;
 pub(crate) const NETWORK_QUEUE_SLOTS: usize = 480;
@@ -233,22 +295,35 @@ impl FairQueue {
         if inner.closed {
             return Err(TrySendError::Closed(item));
         }
+        let mut coalesced = false;
         let became_active = {
             let bucket = &mut inner.buckets[bucket_idx];
-            bucket.queue.push_back(item);
-            if bucket.list == FlowList::Inactive {
-                bucket.list = FlowList::New;
-                bucket.deficit = DRR_QUANTUM_BYTES;
-                true
-            } else {
+            if let Some(tail) = bucket.queue.back_mut()
+                && can_coalesce_pure_ack(&tail.packet, &item.packet)
+            {
+                // Replace the superseded pure cumulative ACK in place while
+                // releasing the incoming semaphore permit immediately.
+                tail.packet = item.packet;
+                coalesced = true;
                 false
+            } else {
+                bucket.queue.push_back(item);
+                if bucket.list == FlowList::Inactive {
+                    bucket.list = FlowList::New;
+                    bucket.deficit = DRR_QUANTUM_BYTES;
+                    true
+                } else {
+                    false
+                }
             }
         };
-        if became_active {
-            inner.new_flows.push_back(bucket_idx as u16);
+        if !coalesced {
+            if became_active {
+                inner.new_flows.push_back(bucket_idx as u16);
+            }
+            inner.len += 1;
+            self.len.store(inner.len, Ordering::Relaxed);
         }
-        inner.len += 1;
-        self.len.store(inner.len, Ordering::Relaxed);
         drop(inner);
         self.notify.notify_one();
         Ok(())
@@ -259,6 +334,9 @@ impl FairQueue {
     /// flow bucket and reuse its semaphore permit so a single bulk elephant
     /// flow cannot tail-drop sparse interactive flows or control traffic.
     fn evict_longest_for(&self, incoming: &ZCPacket) -> Option<OwnedSemaphorePermit> {
+        if incoming.batch_len() > 1 {
+            return None;
+        }
         let target_idx = flow_bucket_for(incoming);
         let evicted = {
             let mut inner = self.inner.lock();
@@ -1192,5 +1270,58 @@ mod tests {
         }
         assert!((4..=6).contains(&count_a), "count_a={count_a} count_b={count_b}");
         assert!((4..=6).contains(&count_b), "count_a={count_a} count_b={count_b}");
+    }
+
+    #[test]
+    fn backlog_pure_tcp_acks_coalesce_monotonically_without_dropping_dupacks_or_sack() {
+        use crate::packet::flow::parse_flow_hash;
+
+        let make_ack = |ack: u32, flags: u8, extra_bytes: usize| -> ZCPacket {
+            let total_len = 40 + extra_bytes;
+            let mut buf = vec![0u8; total_len];
+            buf[0] = 0x45;
+            buf[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+            buf[9] = IP_PROTO_TCP;
+            buf[12..16].copy_from_slice(&[10, 0, 0, 1]);
+            buf[16..20].copy_from_slice(&[10, 0, 0, 2]);
+            buf[20..22].copy_from_slice(&12345u16.to_be_bytes());
+            buf[22..24].copy_from_slice(&443u16.to_be_bytes());
+            buf[24..28].copy_from_slice(&100u32.to_be_bytes());
+            buf[28..32].copy_from_slice(&ack.to_be_bytes());
+            buf[32] = 0x50; // doff = 20B (no options)
+            buf[33] = flags;
+            let mut pkt = ZCPacket::new_with_payload(&buf);
+            pkt.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+            pkt.flow_hash = parse_flow_hash(&pkt);
+            pkt
+        };
+
+        let fq = FairQueue::new();
+        let push = |p: ZCPacket| {
+            fq.try_push(QueuedPacket {
+                packet: p,
+                _slot: None,
+                enqueued_at: None,
+            })
+            .unwrap()
+        };
+
+        // Monotonic pure ACKs coalesce in place.
+        push(make_ack(1000, 0x10, 0));
+        push(make_ack(2000, 0x10, 0));
+        push(make_ack(3000, 0x10, 0));
+        assert_eq!(fq.len(), 1);
+
+        // Duplicate ACK (same ack=3000) must NOT coalesce (preserves Fast Retransmit).
+        push(make_ack(3000, 0x10, 0));
+        assert_eq!(fq.len(), 2);
+
+        // Packet with payload or non-ACK flag (e.g. ECE) must NOT coalesce.
+        push(make_ack(4000, 0x10, 12));
+        push(make_ack(5000, 0x50, 0));
+        assert_eq!(fq.len(), 4);
+
+        let first = fq.try_pop().unwrap().packet;
+        assert_eq!(parse_pure_tcp_ack(&first).unwrap().ack, 3000);
     }
 }

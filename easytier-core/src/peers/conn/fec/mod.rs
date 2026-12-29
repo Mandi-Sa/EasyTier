@@ -272,6 +272,9 @@ struct OwdTracker {
     squeue_ms: u32,
     var_ms: u32,
     samples: u32,
+    ecn_first_above: Option<Instant>,
+    ecn_next_mark: Option<Instant>,
+    ecn_count: u32,
 }
 
 impl OwdTracker {
@@ -284,6 +287,9 @@ impl OwdTracker {
             squeue_ms: 0,
             var_ms: 0,
             samples: 0,
+            ecn_first_above: None,
+            ecn_next_mark: None,
+            ecn_count: 0,
         }
     }
 
@@ -338,6 +344,41 @@ impl OwdTracker {
 
     fn latest_queue_ms(&self) -> u16 {
         self.latest_queue_ms
+    }
+
+    /// CoDel-style (RFC 8289) paced ECN CE trigger driven strictly by forward-path
+    /// 3-sigma standing-queue delay (immune to exogenous drops and physical jitter).
+    fn should_mark_ecn(&mut self, min_rtt_ms: u32, now: Instant) -> bool {
+        if self.samples < 3 {
+            return false;
+        }
+        let thresh = (min_rtt_ms / 2).max(self.var_ms.saturating_mul(3)).max(30);
+        let congested = self.squeue_ms > thresh && (self.latest_queue_ms as u32) > thresh;
+        if !congested {
+            self.ecn_first_above = None;
+            self.ecn_next_mark = None;
+            self.ecn_count = 0;
+            return false;
+        }
+        let hold = Duration::from_millis((min_rtt_ms / 2).clamp(30, 100) as u64);
+        let first = *self.ecn_first_above.get_or_insert(now);
+        if now.saturating_duration_since(first) < hold {
+            return false;
+        }
+        if let Some(next_at) = self.ecn_next_mark
+            && now < next_at
+        {
+            return false;
+        }
+        self.ecn_count = self.ecn_count.saturating_add(1).min(64);
+        // Integer sqrt approximation for RFC 8289 100ms / sqrt(count) pacing.
+        let mut s = 1u32;
+        while (s + 1) * (s + 1) <= self.ecn_count {
+            s += 1;
+        }
+        let interval_ms = (100 / s).max(12) as u64;
+        self.ecn_next_mark = Some(now + Duration::from_millis(interval_ms));
+        true
     }
 }
 
@@ -1171,6 +1212,25 @@ impl PeerConnFec {
         if let Some(rx) = state.rx.as_mut() {
             rx.owd_tracker.record(tx_ts_ms, rx_now_ms, now);
         }
+    }
+
+    pub(super) fn should_mark_rx_ecn(&self, now: Instant) -> bool {
+        if !self.v2_enabled.load(Ordering::Relaxed) {
+            return false;
+        }
+        let mut state = self.state.lock();
+        if state.phase != Phase::Active {
+            return false;
+        }
+        let min_rtt_ms = if state.min_rtt_ms > 0 {
+            state.min_rtt_ms
+        } else {
+            state.baseline_rtt_ms
+        };
+        let Some(rx) = state.rx.as_mut() else {
+            return false;
+        };
+        rx.owd_tracker.should_mark_ecn(min_rtt_ms, now)
     }
 
     pub(super) fn set_tx_pps(&self, pps: u32) {

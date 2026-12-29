@@ -1397,6 +1397,55 @@ fn peer_link_prior_seeds_cold_connection_and_decays_with_ttl() {
 }
 
 #[test]
+fn receiver_ecn_marking_updates_ect_ipv4_checksum_and_ipv6_and_skips_not_ect() {
+    // Build a valid 20B IPv4 header with ECT(0) = 0x02
+    let mut ipv4 = vec![0u8; 40];
+    ipv4[0] = 0x45;
+    ipv4[1] = 0x02; // ECT(0)
+    ipv4[2..4].copy_from_slice(&40u16.to_be_bytes());
+    ipv4[8] = 64;
+    ipv4[9] = 6;
+    ipv4[12..16].copy_from_slice(&[10, 0, 0, 1]);
+    ipv4[16..20].copy_from_slice(&[10, 0, 0, 2]);
+    let checksum = |hdr: &[u8]| -> u16 {
+        let mut s = 0u32;
+        for chunk in hdr.chunks_exact(2) {
+            s += u16::from_be_bytes([chunk[0], chunk[1]]) as u32;
+        }
+        while (s >> 16) != 0 {
+            s = (s & 0xffff) + (s >> 16);
+        }
+        !(s as u16)
+    };
+    let csum = checksum(&ipv4[..20]);
+    ipv4[10..12].copy_from_slice(&csum.to_be_bytes());
+    assert_eq!(checksum(&ipv4[..20]), 0);
+
+    let mut pkt = ZCPacket::new_with_payload(&ipv4);
+    pkt.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+    assert!(super::io::try_mark_ip_ecn_ce(&mut pkt));
+    assert_eq!(pkt.payload()[1] & 0x03, 0x03);
+    assert_eq!(checksum(&pkt.payload()[..20]), 0);
+
+    // Not-ECT IPv4 must never be modified.
+    let mut not_ect = ipv4.clone();
+    not_ect[1] = 0x00;
+    let mut pkt_ne = ZCPacket::new_with_payload(&not_ect);
+    pkt_ne.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+    assert!(!super::io::try_mark_ip_ecn_ce(&mut pkt_ne));
+    assert_eq!(pkt_ne.payload()[1], 0x00);
+
+    // IPv6 ECT(1) -> CE
+    let mut ipv6 = vec![0u8; 40];
+    ipv6[0] = 0x60;
+    ipv6[1] = 0x10; // ECN = 0b01 (ECT(1))
+    let mut pkt6 = ZCPacket::new_with_payload(&ipv6);
+    pkt6.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+    assert!(super::io::try_mark_ip_ecn_ce(&mut pkt6));
+    assert_eq!((pkt6.payload()[1] >> 4) & 0x03, 0x03);
+}
+
+#[test]
 fn coded_harq_chunks_large_24_packet_nack_burst_without_panicking() {
     let mut tx = super::send::Tx::new(1400);
     let mut rx = codec::Decoder::new(1400);
