@@ -600,6 +600,13 @@ impl PeerConn {
             .and_then(|fec| fec.export_link_prior(crate::foundation::time::Instant::now()))
     }
 
+    pub(super) fn effective_loss_rate_pct(&self) -> u32 {
+        if let Some(wire_loss) = self.fec.as_ref().and_then(|f| f.raw_wire_loss_pct()) {
+            return wire_loss.min(100);
+        }
+        self.loss_rate_stats.load(Ordering::Relaxed).min(100)
+    }
+
     fn session_retired(&self) -> bool {
         self.session_filter
             .session

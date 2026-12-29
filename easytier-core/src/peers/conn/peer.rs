@@ -37,8 +37,22 @@ use tokio_util::task::AbortOnDropHandle;
 type ArcPeerConn = Arc<PeerConn>;
 type ConnMap = Arc<DashMap<PeerConnId, ArcPeerConn>>;
 
+/// Scale-free effective path latency combining RTT and one-way loss rate:
+/// - 0% loss -> exact raw `latency_us` (100% identical to upstream on clean links)
+/// - p% loss -> `latency_us * (100 + 4*p) / (100 - p)` so a 90ms clean path cleanly
+///   outranks a 60ms 30%-loss path (188ms effective), while a 20ms 1%-loss path
+///   (21ms effective) still beats a 90ms clean path.
+fn effective_selection_latency_us(latency_us: u64, loss_pct: u32) -> u64 {
+    if loss_pct == 0 || latency_us == 0 {
+        return latency_us;
+    }
+    let p = loss_pct.min(90) as u64;
+    latency_us.saturating_mul(100 + p * 4) / (100 - p)
+}
+
 fn conn_selection_key(conn: &PeerConn) -> (u8, u64) {
     let latency = conn.get_stats().latency_us;
+    let loss_pct = conn.effective_loss_rate_pct();
     (
         if latency > 0 {
             0
@@ -48,7 +62,7 @@ fn conn_selection_key(conn: &PeerConn) -> (u8, u64) {
         } else {
             1
         },
-        latency,
+        effective_selection_latency_us(latency, loss_pct),
     )
 }
 
@@ -299,11 +313,26 @@ impl Peer {
                 .get(&binding.conn_id)
                 .map(|conn| conn.value().clone());
             if let Some(conn) = bound.filter(|conn| !conn.is_closed()) {
-                binding.last_active = Instant::now();
-                drop(flows);
-                tracing::trace!(target: "easytier_core::flow", ?flow_hash, peer_id = self.peer_node_id,
-                    bucket, conn_id = ?conn.get_conn_id(), "reused flow binding");
-                return Some(conn);
+                // Only migrate an active flow off its pinned path when the pinned
+                // path is severely lossy (>= 15%) and a measurably healthier live
+                // default path exists (<= 5% loss and >= 20% better quality score).
+                let bound_loss = conn.effective_loss_rate_pct();
+                let should_migrate = bound_loss >= 15
+                    && self.default_conn.load().as_ref().is_some_and(|best| {
+                        !best.is_closed()
+                            && !Arc::ptr_eq(best, &conn)
+                            && best.effective_loss_rate_pct() <= 5
+                            && conn_selection_key(best).0 == 0
+                            && conn_selection_key(best).1.saturating_mul(10)
+                                <= conn_selection_key(&conn).1.saturating_mul(8)
+                    });
+                if !should_migrate {
+                    binding.last_active = Instant::now();
+                    drop(flows);
+                    tracing::trace!(target: "easytier_core::flow", ?flow_hash, peer_id = self.peer_node_id,
+                        bucket, conn_id = ?conn.get_conn_id(), "reused flow binding");
+                    return Some(conn);
+                }
             }
         }
         let Some(conn) = self.select_conn() else {
@@ -796,5 +825,22 @@ mod tests {
         .unwrap();
 
         peer.close_peer_conn(&conn_id).await.unwrap();
+    }
+
+    #[test]
+    fn loss_aware_selection_prefers_clean_path_over_lower_rtt_lossy_path() {
+        // 0% loss preserves exact raw RTT ordering.
+        assert_eq!(effective_selection_latency_us(60_000, 0), 60_000);
+        assert_eq!(effective_selection_latency_us(90_000, 0), 90_000);
+        // 60ms @ 30% loss (~188ms effective) loses cleanly to 90ms @ 0% loss.
+        assert!(
+            effective_selection_latency_us(90_000, 0)
+                < effective_selection_latency_us(60_000, 30)
+        );
+        // 20ms @ 1% loss (~21ms effective) still beats 90ms @ 0% loss.
+        assert!(
+            effective_selection_latency_us(20_000, 1)
+                < effective_selection_latency_us(90_000, 0)
+        );
     }
 }

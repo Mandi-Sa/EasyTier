@@ -1053,6 +1053,20 @@ impl PeerConnFec {
         self.loss_rate_pct.load(Ordering::Relaxed)
     }
 
+    /// Raw one-way forward wire loss percentage when feedback is active and fresh,
+    /// falling back to the active loss estimate otherwise.
+    pub(crate) fn raw_wire_loss_pct(&self) -> Option<u32> {
+        let state = self.state.lock();
+        if state.phase != Phase::Active {
+            return None;
+        }
+        if let Some((wire_loss, _, _)) = state.prev_feedback {
+            return Some(wire_loss as u32);
+        }
+        let loss = self.loss_rate_pct.load(Ordering::Relaxed);
+        (loss > 0).then_some(loss)
+    }
+
     pub(crate) fn feedback_enabled(&self) -> bool {
         self.feedback_enabled.load(Ordering::Relaxed)
     }
